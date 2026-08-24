@@ -5,6 +5,7 @@ import os
 import threading
 import requests
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from rgbmatrix import RGBMatrix, RGBMatrixOptions, graphics
 
@@ -33,9 +34,17 @@ API_URL = "http://www.ctabustracker.com/bustime/api/v2/getpredictions"
 predictions = []
 fetch_error = False
 first_fetch_done = False
+last_wakeup_time = 0
+wakeup_event = threading.Event()
 
 def is_active_hours():
-    """Returns True if the current time is between 6:30 AM and 8:30 AM, Monday-Friday."""
+    """Returns True if within scheduled hours or if manually woken up recently."""
+    global last_wakeup_time
+    
+    # Check manual wakeup (10 minutes = 600 seconds)
+    if time.time() - last_wakeup_time < 600:
+        return True
+        
     now = datetime.now()
     
     # Check if weekend (5 = Saturday, 6 = Sunday)
@@ -51,8 +60,11 @@ def fetch_cta_data():
     global predictions, fetch_error, first_fetch_done, bus_cache
     while True:
         if not is_active_hours():
-            time.sleep(60)
-            continue
+            # Wait for up to 60 seconds, or until wakeup_event is set
+            wakeup_event.wait(60)
+            wakeup_event.clear()
+            if not is_active_hours():
+                continue
             
         try:
             params = {
@@ -127,7 +139,43 @@ def fetch_cta_data():
         first_fetch_done = True
         time.sleep(15) # Poll every 15 seconds
 
-# Start background polling thread
+# --- HTTP Server for Homebridge ---
+class WakeupHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        global last_wakeup_time, wakeup_event, first_fetch_done, predictions, bus_cache
+        if self.path == '/wakeup':
+            # Clear old state so we show LOAD until the new fetch completes
+            if time.time() - last_wakeup_time > 600:
+                first_fetch_done = False
+                predictions = []
+                bus_cache = {}
+                
+            last_wakeup_time = time.time()
+            wakeup_event.set()
+            self.send_response(200)
+            self.send_header('Content-type', 'text/plain')
+            self.end_headers()
+            self.wfile.write(b"Woke up for 10 minutes")
+        else:
+            self.send_response(404)
+            self.end_headers()
+            
+    def log_message(self, format, *args):
+        pass # Suppress logging to keep console clean
+
+def run_http_server():
+    http_port = int(os.environ.get("HTTP_PORT", 8080))
+    server_address = ('', http_port)
+    try:
+        httpd = HTTPServer(server_address, WakeupHandler)
+        httpd.serve_forever()
+    except Exception as e:
+        print(f"Failed to start HTTP server: {e}")
+
+# Start background threads
+http_thread = threading.Thread(target=run_http_server, daemon=True)
+http_thread.start()
+
 poll_thread = threading.Thread(target=fetch_cta_data, daemon=True)
 poll_thread.start()
 

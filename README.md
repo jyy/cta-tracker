@@ -31,6 +31,24 @@ Instead of hardcoding your API key and stop information, this project uses an in
    ```
 3. Follow the prompts to enter your API key, search for your bus route, and select your specific cross-street. The script will automatically resolve the exact `stpid` and save it securely.
 
+## Homebridge Motion Sensor Integration
+You can optionally configure the matrix to wake up automatically when motion is detected using Homebridge. The script runs a lightweight HTTP server on port `8080` (or `HTTP_PORT` via `.env`) with a `/wakeup` endpoint. Hitting this endpoint instantly powers on the matrix and begins fetching live data for 10 minutes.
+
+### Homebridge Configuration
+1. Install the `homebridge-http-switch` plugin via your Homebridge UI.
+2. Add the switch to your Homebridge config:
+```json
+{
+    "accessory": "HTTP-SWITCH",
+    "name": "CTA Matrix Wakeup",
+    "switchType": "stateless",
+    "onUrl": "http://<YOUR_PI_IP_ADDRESS>:8080/wakeup"
+}
+```
+3. Open the **Apple Home app**, navigate to your Motion Sensor, and create a new Automation:
+   - **When:** Motion is Detected
+   - **Do:** Turn ON the "CTA Matrix Wakeup" switch.
+
 ## Running the Tracker
 Because direct hardware access to the GPIO pins is required to drive the LED matrix, you must run the script with `sudo`:
 
