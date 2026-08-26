@@ -144,8 +144,9 @@ class WakeupHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         global last_wakeup_time, wakeup_event, first_fetch_done, predictions, bus_cache
         if self.path == '/wakeup':
-            # Clear old state so we show LOAD until the new fetch completes
-            if time.time() - last_wakeup_time > 600:
+            # If the board is currently asleep, clear old state so we show LOAD 
+            # rather than stale predictions from yesterday.
+            if not is_active_hours():
                 first_fetch_done = False
                 predictions = []
                 bus_cache = {}
