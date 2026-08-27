@@ -83,18 +83,25 @@ def fetch_cta_data():
                 if "prd" in resp:
                     for prd in resp["prd"]:
                         vid = prd.get("vid", "")
-                        prdctdn = prd.get("prdctdn", "")
+                        prdctdn = prd.get("prdctdn", "").strip()
                         
-                        # Format "5" -> "5m", "DUE" -> "DUE"
-                        if prdctdn.isdigit():
-                            formatted_time = f"{prdctdn}m"
-                            sort_val = int(prdctdn)
-                        elif prdctdn == "DUE":
-                            formatted_time = "DUE"
-                            sort_val = 0
-                        else:
-                            formatted_time = prdctdn
-                            sort_val = 99
+                        # Parse time: handle numbers (including negatives) and text (DUE, DLY)
+                        try:
+                            val = int(prdctdn)
+                            if val < 0:
+                                continue  # Skip negative predictions (bus has already passed)
+                            formatted_time = f"{val}m"
+                            sort_val = val
+                        except ValueError:
+                            if prdctdn == "DUE":
+                                formatted_time = "DUE"
+                                sort_val = 0
+                            elif prdctdn == "DLY":
+                                formatted_time = "DLY"
+                                sort_val = 99
+                            else:
+                                formatted_time = prdctdn
+                                sort_val = 99
                             
                         # Use the tablockid as a fallback if vid is empty
                         uid = vid if vid else prd.get("tablockid", str(sort_val))
