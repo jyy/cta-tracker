@@ -37,6 +37,9 @@ first_fetch_done = False
 last_wakeup_time = 0
 wakeup_event = threading.Event()
 
+# Matrix Rotation: 0, 90, 180, or 270 (Counter-clockwise is 270)
+MATRIX_ROTATION = 270
+
 def is_active_hours():
     """Returns True if within scheduled hours or if manually woken up recently."""
     global last_wakeup_time
@@ -196,6 +199,9 @@ options.parallel = 1
 options.hardware_mapping = 'adafruit-hat'
 options.gpio_slowdown = 4
 options.brightness = 75
+
+if MATRIX_ROTATION != 0:
+    options.pixel_mapper_config = f"Rotate:{MATRIX_ROTATION}"
 
 # Load a perfectly crisp BDF pixel font BEFORE creating the matrix 
 # (rgbmatrix drops root privileges upon matrix initialization)
