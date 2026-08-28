@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 import time
+import json
 import sys
 import os
 import threading
 import requests
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from rgbmatrix import RGBMatrix, RGBMatrixOptions, graphics
 
@@ -36,6 +37,7 @@ fetch_error = False
 first_fetch_done = False
 last_wakeup_time = 0
 wakeup_event = threading.Event()
+start_time = time.time()
 
 # Matrix Rotation: 0, 90, 180, or 270 (Counter-clockwise is 270)
 MATRIX_ROTATION = 270
@@ -154,12 +156,18 @@ class WakeupHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         global last_wakeup_time, wakeup_event, first_fetch_done, predictions, bus_cache
         if self.path == '/wakeup':
+            # If the board is already awake, ignore the ping completely
+            # so we don't extend the timer or reset the display.
+            if is_active_hours():
+                self.send_response(200)
+                self.end_headers()
+                return
+
             # If the board is currently asleep, clear old state so we show LOAD 
             # rather than stale predictions from yesterday.
-            if not is_active_hours():
-                first_fetch_done = False
-                predictions = []
-                bus_cache = {}
+            first_fetch_done = False
+            predictions = []
+            bus_cache = {}
                 
             last_wakeup_time = time.time()
             wakeup_event.set()
@@ -167,10 +175,27 @@ class WakeupHandler(BaseHTTPRequestHandler):
             self.send_header('Content-type', 'text/plain')
             self.end_headers()
             self.wfile.write(b"Woke up for 10 minutes")
+        elif self.path == '/status':
+            body = json.dumps({
+                "uptime_seconds": round(time.time() - start_time, 1),
+                "active_hours": is_active_hours(),
+            }).encode()
+            self.send_response(200)
+            self.send_header('Content-type', 'application/json')
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self.send_response(404)
             self.end_headers()
-            
+
+    def do_HEAD(self):
+        # Some HTTP switches (and health checks) send HEAD instead of GET.
+        if self.path in ('/wakeup', '/status'):
+            self.send_response(200)
+        else:
+            self.send_response(404)
+        self.end_headers()
+
     def log_message(self, format, *args):
         pass # Suppress logging to keep console clean
 
@@ -178,7 +203,9 @@ def run_http_server():
     http_port = int(os.environ.get("HTTP_PORT", 8080))
     server_address = ('', http_port)
     try:
-        httpd = HTTPServer(server_address, WakeupHandler)
+        ThreadingHTTPServer.allow_reuse_address = True
+        ThreadingHTTPServer.daemon_threads = True
+        httpd = ThreadingHTTPServer(server_address, WakeupHandler)
         httpd.serve_forever()
     except Exception as e:
         print(f"Failed to start HTTP server: {e}")
