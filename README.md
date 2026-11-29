@@ -10,8 +10,8 @@ A Python script that displays live Chicago Transit Authority (CTA) bus predictio
 
 ## Hardware Requirements
 - Raspberry Pi (tested on Pi 4)
-- 32x32 RGB LED Matrix
-- Adafruit RGB Matrix HAT (or equivalent hardware mapping)
+- [Adafruit 32x32 RGB LED Matrix Panel - 4mm Pitch (PID 607)](https://www.adafruit.com/product/607)
+- [Adafruit RGB Matrix HAT + RTC for Raspberry Pi (PID 2345)](https://www.adafruit.com/product/2345) (or equivalent hardware mapping)
 
 ## Prerequisites
 This project requires the excellent [rpi-rgb-led-matrix](https://github.com/hzeller/rpi-rgb-led-matrix) library to drive the hardware. Ensure the Python bindings are installed on your system.
