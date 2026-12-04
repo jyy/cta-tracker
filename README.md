@@ -7,6 +7,7 @@ A Python script that displays live Chicago Transit Authority (CTA) bus predictio
 - **Dynamic Animation:** Features a custom-built, 8-frame stick figure runner that progressively speeds up (from a stroll to a full sprint) as the bus gets closer to your stop.
 - **Ghost Bus Debouncing:** Intelligently caches vehicle IDs to prevent the matrix from flickering when buses temporarily drop off the CTA API due to cell dead zones.
 - **Automated Commute Schedule:** Designed to run 24/7 as a `systemd` background service, but automatically blanks the screen and pauses API polling outside of morning commute hours (6:30 AM to 8:30 AM, Monday-Friday) to save power and prevent LED burn-in.
+- **Local LED Matrix Emulator:** Includes a zero-dependency desktop window emulator (`led_emulator.py` + bundled `fonts/6x10.bdf`) to preview the 32x32 LED display, animations, and color transitions locally on macOS or Linux without Raspberry Pi hardware.
 
 ## Hardware Requirements
 - Raspberry Pi (tested on Pi 4)
@@ -49,8 +50,32 @@ You can optionally configure the matrix to wake up automatically when motion is 
    - **When:** Motion is Detected
    - **Do:** Turn ON the "CTA Matrix Wakeup" switch.
 
+## Local Preview (LED Matrix Emulator)
+You can preview the LED matrix locally in a desktop window without Raspberry Pi hardware or third-party GUI packages. When `rgbmatrix` is not installed (or `--emulate` is passed), `cta_tracker.py` automatically launches the local window emulator:
+
+```bash
+# Preview with simulated countdowns (no .env / API key required)
+./cta_tracker.py --emulate --demo
+
+# Preview with live CTA API data (if .env is configured)
+./cta_tracker.py --emulate
+
+# Customize LED pixel scale, physical 1:1 4mm pitch size, or export a PNG frame
+./cta_tracker.py --emulate --demo --1to1
+./cta_tracker.py --emulate --demo --scale 20
+./cta_tracker.py --screenshot preview.png
+```
+
+### Emulator Window Keyboard Controls
+- **`1`–`5`:** Jump to arrival presets (`DUE` sprint, `5m` run, `10m` fast walk, `14m` stroll, `18m` / `DLY`)
+- **`6`:** Cycle diagnostic states (`NONE` → `LOAD` → `ERR`)
+- **`A`:** Auto-cycle countdown (`16m` → `DUE`) to preview color and animation speed transitions
+- **`S`:** Toggle sleep/blank screen (test Homebridge wakeup via `curl http://localhost:8080/wakeup`)
+- **`L`:** Switch to live CTA API polling (when `.env` is configured)
+- **`Q` / `Esc`:** Close the emulator cleanly
+
 ## Running the Tracker
-Because direct hardware access to the GPIO pins is required to drive the LED matrix, you must run the script with `sudo`:
+Because direct hardware access to the GPIO pins is required to drive the physical LED matrix on a Raspberry Pi, run the script with `sudo`:
 
 ```bash
 sudo ./cta_tracker.py

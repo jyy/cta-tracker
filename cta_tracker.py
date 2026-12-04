@@ -1,14 +1,40 @@
 #!/usr/bin/env python3
+import argparse
 import time
 import json
 import sys
 import os
 import threading
-import requests
+import urllib.parse
+import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from rgbmatrix import RGBMatrix, RGBMatrixOptions, graphics
+try:
+    import requests
+except ImportError:
+    requests = None
+
+_FORCE_EMULATE = (
+    "--emulate" in sys.argv
+    or "--demo" in sys.argv
+    or "--1to1" in sys.argv
+    or "--screenshot" in sys.argv
+    or os.environ.get("CTA_EMULATE", "").lower() in ("1", "true", "yes")
+)
+
+if _FORCE_EMULATE:
+    from led_emulator import RGBMatrix, RGBMatrixOptions, graphics, set_key_handler, set_window_subtitle
+    EMULATOR_MODE = True
+else:
+    try:
+        from rgbmatrix import RGBMatrix, RGBMatrixOptions, graphics
+        EMULATOR_MODE = False
+        set_key_handler = None
+        set_window_subtitle = None
+    except ImportError:
+        from led_emulator import RGBMatrix, RGBMatrixOptions, graphics, set_key_handler, set_window_subtitle
+        EMULATOR_MODE = True
 
 # --- Load Environment Variables ---
 env_path = os.path.join(os.path.dirname(__file__), '.env')
@@ -43,6 +69,11 @@ start_time = time.time()
 bus_cache = {}
 font = None
 
+# Emulator / preview state (inactive in production hardware mode)
+always_active = False
+demo_mode = None  # None = live API, "auto" = countdown demo, "preset" = manual state
+demo_diag_idx = 0
+
 # Matrix Rotation: 0, 90, 180, or 270 (Counter-clockwise is 270)
 MATRIX_ROTATION = 270
 
@@ -56,6 +87,9 @@ def _reset_state_locked():
 
 def is_active_hours(now_dt=None, now_ts=None):
     """Returns True if within scheduled hours or if manually woken up recently."""
+    if always_active:
+        return True
+
     if now_ts is None:
         now_ts = time.time()
 
@@ -190,13 +224,31 @@ def _update_predictions_locked(parsed_buses, now_ts=None):
     fetch_error = False
     first_fetch_done = True
 
+def _http_get_json(url, params, timeout=10):
+    """Fetches JSON from CTA API using requests if installed, or stdlib urllib."""
+    if requests is not None:
+        response = requests.get(url, params=params, timeout=timeout)
+        response.raise_for_status()
+        return response.json()
+
+    query = urllib.parse.urlencode(params)
+    full_url = f"{url}?{query}"
+    with urllib.request.urlopen(full_url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
 def fetch_cta_data():
     global fetch_error, first_fetch_done
     while True:
         with state_lock:
+            in_demo = demo_mode is not None
             active = is_active_hours()
-            if not active:
+            if not active and not in_demo:
                 _reset_state_locked()
+
+        if in_demo:
+            wakeup_event.wait(1.0)
+            wakeup_event.clear()
+            continue
 
         if not active:
             # Wait up to 60s (or exact seconds until 6:30 AM M-F), or until wakeup_event is set
@@ -213,12 +265,12 @@ def fetch_cta_data():
                 "stpid": STOP_ID,
                 "format": "json"
             }
-            response = requests.get(API_URL, params=params, timeout=10)
-            response.raise_for_status()
-            data = response.json()
+            data = _http_get_json(API_URL, params=params, timeout=10)
             parsed_buses = _parse_cta_predictions(data)
 
             with state_lock:
+                if demo_mode is not None:
+                    continue
                 if not is_active_hours():
                     _reset_state_locked()
                     continue
@@ -226,6 +278,8 @@ def fetch_cta_data():
         except Exception as e:
             print(f"Error fetching CTA data: {e}")
             with state_lock:
+                if demo_mode is not None:
+                    continue
                 if not is_active_hours():
                     _reset_state_locked()
                     continue
@@ -426,22 +480,183 @@ def draw_tracker(canvas):
             c2_bright, _, _ = get_pred_color(preds[1])
             graphics.DrawText(canvas, font, 1, 29, c2_bright, preds[1])
 
-def main():
-    global font
+DEMO_PRESETS = {
+    "1": (["DUE", "8m"], "Preset 1: Sprint (DUE)"),
+    "2": (["5m", "13m"], "Preset 2: Run (5m)"),
+    "3": (["10m", "18m"], "Preset 3: Fast Walk (10m)"),
+    "4": (["14m", "24m"], "Preset 4: Stroll (14m)"),
+    "5": (["18m", "DLY"], "Preset 5: Far / Delayed"),
+}
 
-    if not CTA_API_KEY or not ROUTE or not STOP_ID:
+def _update_emulator_subtitle(mode_label):
+    if set_window_subtitle is not None:
+        set_window_subtitle(f"{mode_label}  [1-6 Presets | A Auto | S Sleep | Q Quit]")
+
+def _step_auto_demo():
+    """Updates predictions in auto-cycle demo mode so user can preview every color & pace."""
+    global fetch_error, first_fetch_done
+    with state_lock:
+        if demo_mode != "auto" or not is_active_hours():
+            return
+        # Step down from 16m -> 0m (DUE) at ~1.5s per simulated minute
+        step = int(time.time() / 1.5) % 18
+        lead_min = 16 - step
+        first_str = "DUE" if lead_min <= 0 else f"{lead_min}m"
+        second_min = max(lead_min + 9, 4)
+        predictions[:] = [first_str, f"{second_min}m"]
+        fetch_error = False
+        first_fetch_done = True
+
+def _handle_emulator_key(ch):
+    """Keyboard handler for switching preview presets and sleep state in the local window."""
+    global always_active, last_wakeup_time, demo_mode, demo_diag_idx, predictions, fetch_error, first_fetch_done
+    key = ch.lower()
+
+    if key in DEMO_PRESETS:
+        preds_list, label = DEMO_PRESETS[key]
+        with state_lock:
+            always_active = True
+            demo_mode = "preset"
+            predictions = list(preds_list)
+            fetch_error = False
+            first_fetch_done = True
+        _update_emulator_subtitle(label)
+    elif key == "6":
+        with state_lock:
+            always_active = True
+            demo_mode = "preset"
+            state_kind = demo_diag_idx % 3
+            demo_diag_idx += 1
+            if state_kind == 0:
+                predictions = []
+                fetch_error = False
+                first_fetch_done = True
+                label = "Preset 6: NONE"
+            elif state_kind == 1:
+                predictions = []
+                fetch_error = False
+                first_fetch_done = False
+                label = "Preset 6: LOAD"
+            else:
+                predictions = []
+                fetch_error = True
+                first_fetch_done = True
+                label = "Preset 6: ERR"
+        _update_emulator_subtitle(label)
+    elif key == "a":
+        with state_lock:
+            always_active = True
+            demo_mode = "auto"
+        _step_auto_demo()
+        _update_emulator_subtitle("Demo: Auto Countdown")
+    elif key == "s":
+        with state_lock:
+            if is_active_hours():
+                always_active = False
+                last_wakeup_time = 0
+                _reset_state_locked()
+                sleeping = True
+            else:
+                always_active = True
+                if demo_mode is None and not (CTA_API_KEY and ROUTE and STOP_ID):
+                    demo_mode = "auto"
+                wakeup_event.set()
+                sleeping = False
+        if not sleeping and demo_mode == "auto":
+            _step_auto_demo()
+        _update_emulator_subtitle("Sleeping (Blank / curl :8080/wakeup)" if sleeping else "Awake")
+    elif key == "l":
+        if CTA_API_KEY and ROUTE and STOP_ID:
+            with state_lock:
+                always_active = True
+                demo_mode = None
+                _reset_state_locked()
+                wakeup_event.set()
+            _update_emulator_subtitle(f"Live Stop {STOP_ID}")
+        else:
+            print("Live mode unavailable: configure .env via ./setup.py first.")
+
+def _parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="CTA Bus Tracker for 32x32 RGB LED Matrix")
+    parser.add_argument(
+        "--emulate",
+        action="store_true",
+        help="Force local desktop LED matrix emulator window",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run with simulated bus countdowns (no CTA API key required)",
+    )
+    parser.add_argument(
+        "--scale",
+        type=int,
+        default=int(os.environ.get("CTA_EMULATOR_SCALE", "15")),
+        help="Pixel size per LED in the emulator window (default: 15)",
+    )
+    parser.add_argument(
+        "--1to1",
+        dest="one_to_one",
+        action="store_true",
+        help="Size the emulator window to physical 1:1 4mm pitch (128mm x 128mm) using display DPI",
+    )
+    parser.add_argument(
+        "--respect-schedule",
+        action="store_true",
+        help="In emulator mode, obey the 6:30-8:30 AM M-F blanking schedule at startup",
+    )
+    parser.add_argument(
+        "--screenshot",
+        metavar="PATH",
+        help="Render a single emulator frame to a PNG file and exit",
+    )
+    return parser.parse_args(argv)
+
+def _resolve_font_path():
+    candidates = [
+        os.environ.get("CTA_FONT_PATH", ""),
+        "/home/jyy/rpi-rgb-led-matrix/fonts/6x10.bdf",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "6x10.bdf"),
+    ]
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return candidates[-1]
+
+def main():
+    global font, always_active, demo_mode, fetch_error, first_fetch_done
+
+    args = _parse_args()
+    has_credentials = bool(CTA_API_KEY and ROUTE and STOP_ID)
+
+    if not EMULATOR_MODE and not has_credentials:
         print("Error: Missing CTA_API_KEY, CTA_ROUTE, or CTA_STOP_ID.")
         print("Please run ./setup.py first to configure your .env file.")
         sys.exit(1)
 
-    # Start background threads
-    http_thread = threading.Thread(target=run_http_server, daemon=True)
-    http_thread.start()
+    if EMULATOR_MODE:
+        always_active = not args.respect_schedule
+        if set_key_handler is not None:
+            set_key_handler(_handle_emulator_key)
 
-    poll_thread = threading.Thread(target=fetch_cta_data, daemon=True)
-    poll_thread.start()
+        if args.demo or not has_credentials:
+            demo_mode = "auto"
+            _step_auto_demo()
+            _update_emulator_subtitle("Demo: Auto Countdown")
+            if not has_credentials and not args.demo:
+                print("No .env credentials found — starting emulator in Demo mode.")
+        else:
+            _update_emulator_subtitle(f"Live Stop {STOP_ID}")
 
-    # --- Matrix Hardware Configuration ---
+    # Start background threads (skip if just exporting a one-shot screenshot in demo mode)
+    if not (args.screenshot and demo_mode is not None):
+        http_thread = threading.Thread(target=run_http_server, daemon=True)
+        http_thread.start()
+
+        poll_thread = threading.Thread(target=fetch_cta_data, daemon=True)
+        poll_thread.start()
+
+    # --- Matrix Hardware / Emulator Configuration ---
     options = RGBMatrixOptions()
     options.rows = 32
     options.cols = 32
@@ -451,13 +666,19 @@ def main():
     options.gpio_slowdown = 4
     options.brightness = 75
 
+    if EMULATOR_MODE:
+        options.emulator_scale = args.scale
+        options.emulator_1to1 = args.one_to_one
+        if args.screenshot:
+            options.emulator_headless = True
+
     if MATRIX_ROTATION != 0:
         options.pixel_mapper_config = f"Rotate:{MATRIX_ROTATION}"
 
     # Load a perfectly crisp BDF pixel font BEFORE creating the matrix
     # (rgbmatrix drops root privileges upon matrix initialization)
     font = graphics.Font()
-    font.LoadFont("/home/jyy/rpi-rgb-led-matrix/fonts/6x10.bdf")
+    font.LoadFont(_resolve_font_path())
 
     try:
         matrix = RGBMatrix(options=options)
@@ -469,10 +690,30 @@ def main():
     width = matrix.width
     height = matrix.height
 
-    print(f"Matrix active ({width}x{height}). Tracking CTA Stop {STOP_ID}. Press Ctrl+C to exit.")
+    if args.screenshot and EMULATOR_MODE:
+        if demo_mode == "auto":
+            with state_lock:
+                predictions[:] = ["5m", "13m"]
+                fetch_error = False
+                first_fetch_done = True
+        draw_tracker(canvas)
+        matrix.SwapOnVSync(canvas)
+        matrix.save_screenshot(args.screenshot)
+        matrix.Clear()
+        print(f"Saved LED matrix preview screenshot to {args.screenshot}")
+        return
+
+    if EMULATOR_MODE:
+        mode_desc = f"Demo mode" if demo_mode else f"CTA Stop {STOP_ID} (Route {ROUTE})"
+        print(f"LED Matrix Emulator active ({width}x{height}) — {mode_desc}.")
+        print("Window controls: [1-5] Arrival presets | [6] NONE/LOAD/ERR | [A] Auto countdown | [S] Sleep/Wake | [L] Live API | [Q/Esc] Quit")
+    else:
+        print(f"Matrix active ({width}x{height}). Tracking CTA Stop {STOP_ID}. Press Ctrl+C to exit.")
 
     try:
         while True:
+            if EMULATOR_MODE and demo_mode == "auto":
+                _step_auto_demo()
             draw_tracker(canvas)
             canvas = matrix.SwapOnVSync(canvas)
             time.sleep(0.05) # 20 FPS
