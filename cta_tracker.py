@@ -1255,9 +1255,8 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
         # Berteau countdown right-aligned to x=31 (tabular 3px digit boxes, no ' tick, or <1 for DUE)
         if cd_str:
             if cd_str == "DUE":
-                # Tuck '<' 1px right (x=26..28) next to right-aligned '1' (lit x=30..31) so '<1'
-                # sits cleanly separated from the ETA (3px dark gap at x=23..25) with crisp 1px kerning.
-                graphics.DrawText(canvas, f_sm, 26, y_base, c_cd, "<")
+                # Tight 3px '<' at x=27..28 with 1px dark gap (x=29) before right-aligned '1' (lit x=30..31)
+                graphics.DrawText(canvas, f_sm, 27, y_base, c_cd, "<")
                 graphics.DrawText(canvas, f_sm, 29, y_base, c_cd, "1")
             else:
                 disp_cd = cd_str[:-1] if cd_str.endswith("m") else cd_str
