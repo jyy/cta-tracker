@@ -2,6 +2,8 @@
 import argparse
 import base64
 from collections import deque
+import math
+import re
 import time
 import json
 import sys
@@ -71,6 +73,34 @@ DEST_STOP_ID = os.environ.get("CTA_DEST_STOP_ID") or ("8195" if STOP_ID == "8189
 DISPLAY_MODE_DEFAULT = os.environ.get("CTA_DISPLAY_MODE", "corridor").strip().lower()
 DEFAULT_BRIGHTNESS = max(5, min(100, int(os.environ.get("CTA_BRIGHTNESS", "45"))))
 DEFAULT_TEXT_BRIGHTNESS = max(30, min(100, int(os.environ.get("CTA_TEXT_BRIGHTNESS", "75"))))
+DEFAULT_BUS_DOT_EFFECT = "solid"
+VALID_BUS_DOT_EFFECTS = ("solid", "pulse", "flash")
+DEFAULT_COLORS = {
+    "clock": "#ffb400",
+    "berteau": "#1eafff",
+    "past_bus": "#1eafff",
+    "past_leader": "#0c4673",
+    "leader_wait": "#464b5a",
+    "leader_leave": "#005f19",
+    "leader_hurry": "#643700",
+    "leader_now": "#640f0f",
+}
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+def _hex_to_rgb(hex_str, fallback=(255, 255, 255)):
+    if isinstance(hex_str, str) and _HEX_COLOR_RE.match(hex_str.strip()):
+        h = hex_str.strip()[1:]
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    return fallback
+
+def _normalize_colors(raw_colors):
+    out = dict(DEFAULT_COLORS)
+    if isinstance(raw_colors, dict):
+        for k in DEFAULT_COLORS:
+            val = raw_colors.get(k)
+            if isinstance(val, str) and _HEX_COLOR_RE.match(val.strip()):
+                out[k] = val.strip().lower()
+    return out
 
 # Global state for predictions (guarded by state_lock)
 state_lock = threading.Lock()
@@ -96,6 +126,8 @@ show_past_eta = os.environ.get("CTA_SHOW_PAST_ETA", "1").lower() not in ("0", "f
 use_gps = os.environ.get("CTA_USE_GPS", "0").lower() in ("1", "true", "yes")
 panel_brightness = DEFAULT_BRIGHTNESS
 text_brightness = DEFAULT_TEXT_BRIGHTNESS
+bus_dot_effect = DEFAULT_BUS_DOT_EFFECT
+color_config = dict(DEFAULT_COLORS)
 saved_config = {}
 config_file_exists = False
 
@@ -187,6 +219,10 @@ def _normalize_config(raw):
         cfg["show_past_eta"] = raw["show_past_eta"]
     if isinstance(raw.get("use_gps"), bool):
         cfg["use_gps"] = raw["use_gps"]
+    if raw.get("bus_dot_effect") in VALID_BUS_DOT_EFFECTS:
+        cfg["bus_dot_effect"] = raw["bus_dot_effect"]
+    if isinstance(raw.get("colors"), dict):
+        cfg["colors"] = _normalize_colors(raw["colors"])
     if raw.get("provider") in ("auto", "gtfs", "bustime"):
         cfg["provider"] = raw["provider"]
     return cfg
@@ -539,6 +575,8 @@ def _current_persisted_dict_locked():
         "display_mode": display_mode,
         "show_past_eta": bool(show_past_eta),
         "use_gps": bool(use_gps),
+        "bus_dot_effect": bus_dot_effect,
+        "colors": dict(color_config),
         "provider": active_provider.name if active_provider else "auto",
     }
 
@@ -580,6 +618,9 @@ def _build_state_payload_locked():
         "display_mode": display_mode,
         "show_past_eta": bool(show_past_eta),
         "use_gps": bool(use_gps),
+        "bus_dot_effect": bus_dot_effect,
+        "colors": dict(color_config),
+        "default_colors": dict(DEFAULT_COLORS),
         "brightness": int(panel_brightness),
         "text_brightness": int(text_brightness),
         "demo_mode": demo_mode,
@@ -598,7 +639,7 @@ def _build_state_payload_locked():
 
 def _apply_settings_locked(data):
     """Apply live settings updates under state_lock. Returns optional subtitle update string."""
-    global panel_brightness, text_brightness, display_mode, show_past_eta, use_gps, active_provider
+    global panel_brightness, text_brightness, display_mode, show_past_eta, use_gps, bus_dot_effect, color_config, active_provider
     global demo_mode, demo_clock_hm, demo_active_preset, demo_diag_state, demo_label, force_sleep, last_wakeup_time
 
     if "brightness" in data and data["brightness"] is not None:
@@ -609,6 +650,16 @@ def _apply_settings_locked(data):
         display_mode = data["display_mode"]
     if "show_past_eta" in data and isinstance(data["show_past_eta"], bool):
         show_past_eta = data["show_past_eta"]
+    if data.get("bus_dot_effect") in VALID_BUS_DOT_EFFECTS:
+        bus_dot_effect = data["bus_dot_effect"]
+    if isinstance(data.get("colors"), dict):
+        merged = dict(color_config)
+        for k, v in data["colors"].items():
+            if k in DEFAULT_COLORS and isinstance(v, str) and _HEX_COLOR_RE.match(v.strip()):
+                merged[k] = v.strip().lower()
+        color_config = merged
+    if data.get("reset_colors"):
+        color_config = dict(DEFAULT_COLORS)
     if "use_gps" in data and isinstance(data["use_gps"], bool):
         if use_gps != data["use_gps"]:
             use_gps = data["use_gps"]
@@ -1025,16 +1076,27 @@ def _scale_color(r, g, b, pct, gfx=None):
     s = max(0.20, min(1.0, float(pct) / 100.0))
     return g_mod.Color(int(round(r * s)), int(round(g * s)), int(round(b * s)))
 
-def _get_corridor_colors(bus_entry, text_pct=100, gfx=None):
+def _bus_dot_scale(effect, now_ts):
+    """Return brightness multiplier (0..1) for bus dots based on selected dot effect."""
+    if effect == "pulse":
+        return 0.25 + 0.75 * (0.5 + 0.5 * math.sin(now_ts * (2.0 * math.pi / 1.5)))
+    if effect == "flash":
+        return 1.0 if (now_ts % 1.0) < 0.6 else 0.12
+    return 1.0
+
+def _get_corridor_colors(bus_entry, text_pct=100, gfx=None, colors=None):
     """Return (dot_color, eta_color, countdown_color, leader_color) framed around leaving for Berteau."""
     g = gfx if gfx is not None else graphics
+    cfg = colors if colors is not None else color_config
     if bus_entry.get("past_origin"):
-        # Already passed Berteau, cruising south to Lane Tech (same bright blue as Berteau stop)
+        # Already passed Berteau, cruising south to Lane Tech
+        pb_rgb = _hex_to_rgb(cfg.get("past_bus"), BERTEAU_BLUE)
+        pl_rgb = _hex_to_rgb(cfg.get("past_leader"), BERTEAU_BLUE_LEADER)
         return (
-            g.Color(*BERTEAU_BLUE),
-            _scale_color(*BERTEAU_BLUE, text_pct, gfx=g),
+            g.Color(*pb_rgb),
+            _scale_color(*pb_rgb, text_pct, gfx=g),
             g.Color(0, 0, 0),
-            g.Color(*BERTEAU_BLUE_LEADER),
+            g.Color(*pl_rgb),
         )
 
     pred_str = bus_entry.get("text", "")
@@ -1042,35 +1104,39 @@ def _get_corridor_colors(bus_entry, text_pct=100, gfx=None):
 
     if 4 <= mins <= 7:
         # Ideal walk-out-the-door window (centered on 5-6 min) -> Bright Green
+        ldr = _hex_to_rgb(cfg.get("leader_leave"), (0, 95, 25))
         return (
             g.Color(0, 255, 50),
             _scale_color(0, 255, 50, text_pct, gfx=g),
             _scale_color(0, 255, 50, text_pct, gfx=g),
-            g.Color(0, 95, 25),
+            g.Color(*ldr),
         )
     if 2 <= mins <= 3:
         # Tight / jog to stop -> Warm Orange/Amber
+        ldr = _hex_to_rgb(cfg.get("leader_hurry"), (100, 55, 0))
         return (
             g.Color(255, 135, 0),
             _scale_color(255, 145, 0, text_pct, gfx=g),
             _scale_color(255, 135, 0, text_pct, gfx=g),
-            g.Color(100, 55, 0),
+            g.Color(*ldr),
         )
     if mins <= 1:
         # At Berteau now / too late to leave house -> Red
+        ldr = _hex_to_rgb(cfg.get("leader_now"), (100, 15, 15))
         return (
             g.Color(255, 35, 35),
             _scale_color(255, 50, 50, text_pct, gfx=g),
             _scale_color(255, 35, 35, text_pct, gfx=g),
-            g.Color(100, 15, 15),
+            g.Color(*ldr),
         )
 
     # >= 8m away: Wait inside / heads-up -> Crisp White
+    ldr = _hex_to_rgb(cfg.get("leader_wait"), (70, 75, 90))
     return (
         g.Color(225, 235, 255),
         _scale_color(235, 240, 255, text_pct, gfx=g),
         _scale_color(180, 195, 225, text_pct, gfx=g),
-        g.Color(70, 75, 90),
+        g.Color(*ldr),
     )
 
 def _solve_non_overlapping_rows(ideal_ys, min_y=10, max_y=30, min_gap=7):
@@ -1126,6 +1192,9 @@ def draw_corridor_tracker(
     use_gps_pos=None,
     gfx=None,
     f_sm_arg=None,
+    colors=None,
+    dot_effect=None,
+    anim_ts=None,
 ):
     """Draws the Western Ave North->South corridor (top -> Berteau midpoint -> Lane Tech bottom)."""
     g = gfx if gfx is not None else graphics
@@ -1135,11 +1204,21 @@ def draw_corridor_tracker(
         text_pct = text_brightness
     if use_gps_pos is None:
         use_gps_pos = use_gps
+    cfg_colors = colors if colors is not None else color_config
+    eff_mode = dot_effect if dot_effect is not None else bus_dot_effect
+    dot_scale = _bus_dot_scale(eff_mode, time.time() if anim_ts is None else anim_ts)
 
     # 1. Top-Right Clock (baseline y=5 -> lit rows y=0..4 in hzeller BDF coords); top-left stays open for Western Ave
     h_str, m_str = _format_12h_hm(now)
-    c_clock = _scale_color(255, 180, 0, text_pct, gfx=g)
-    c_colon = c_clock if now.second % 2 == 0 else _scale_color(55, 38, 0, text_pct, gfx=g)
+    clk_rgb = _hex_to_rgb(cfg_colors.get("clock"), (255, 180, 0))
+    c_clock = _scale_color(*clk_rgb, text_pct, gfx=g)
+    c_colon = c_clock if now.second % 2 == 0 else _scale_color(
+        int(round(clk_rgb[0] * 0.22)),
+        int(round(clk_rgb[1] * 0.22)),
+        int(round(clk_rgb[2] * 0.22)),
+        text_pct,
+        gfx=g,
+    )
     w_h = g.DrawText(canvas, f_sm, 0, -10, c_clock, h_str)  # Measure off-canvas
     w_col = g.DrawText(canvas, f_sm, 0, -10, c_colon, ":")
     w_m = _measure_bdf_text(f_sm, m_str)
@@ -1157,8 +1236,8 @@ def draw_corridor_tracker(
     c_road = g.Color(45, 52, 68)
     g.DrawLine(canvas, 0, y_top, 0, y_lanetech, c_road)
 
-    # Berteau midpoint cross-street tick (y=15, x=0..1) in bright blue
-    c_berteau = g.Color(*BERTEAU_BLUE)
+    # Berteau midpoint cross-street tick (y=15, x=0..1)
+    c_berteau = g.Color(*_hex_to_rgb(cfg_colors.get("berteau"), BERTEAU_BLUE))
     g.DrawLine(canvas, 0, y_berteau, 1, y_berteau, c_berteau)
 
     # Lane Tech Myrtle Green & Old Gold 2x2 checkerboard at bottom (x=0..1, y=30..31)
@@ -1202,8 +1281,14 @@ def draw_corridor_tracker(
             min_gap=2,
         )
         for y_dot, (_, b) in zip(past_dot_ys, past_only):
-            c_dot, _, _, _ = _get_corridor_colors(b, gfx=g)
-            canvas.SetPixel(0, y_dot, c_dot.red, c_dot.green, c_dot.blue)
+            c_dot, _, _, _ = _get_corridor_colors(b, gfx=g, colors=cfg_colors)
+            canvas.SetPixel(
+                0,
+                y_dot,
+                int(round(c_dot.red * dot_scale)),
+                int(round(c_dot.green * dot_scale)),
+                int(round(c_dot.blue * dot_scale)),
+            )
 
         labeled_candidates = [b for b in corridor_list if not b.get("past_origin")][:3]
     else:
@@ -1315,7 +1400,7 @@ def draw_corridor_tracker(
     # For 2-digit hours (leading '1' at x=7..8), bends span {2..5} (4 columns for up to 3 buses).
     label_mids = [yb - 3 for yb in label_baselines]
     n_buses = len(dot_ys)
-    leader_colors = [_get_corridor_colors(b, gfx=g)[3] for _, b in positioned]
+    leader_colors = [_get_corridor_colors(b, gfx=g, colors=cfg_colors)[3] for _, b in positioned]
     color_keys = [(c.red, c.green, c.blue) for c in leader_colors]
     per_bus_cands = [
         (2, 3, 4, 5) if len(eta_str) >= 5 else (2, 3, 4, 5, 6, 7, 8)
@@ -1386,7 +1471,7 @@ def draw_corridor_tracker(
         y_mid = label_mids[idx]
         x_bend = bend_xs[idx]
         eta_str, _ = row_strings[idx]
-        _, _, _, c_leader = _get_corridor_colors(b, gfx=g)
+        _, _, _, c_leader = _get_corridor_colors(b, gfx=g, colors=cfg_colors)
         if len(eta_str) >= 5:
             # 2-digit hour (10-12): leading '1' leftmost lit pixel at x=7 -> x_end = 6
             xb = min(5, x_bend)
@@ -1407,8 +1492,14 @@ def draw_corridor_tracker(
 
     # Draw single-pixel bus markers on Western Ave (x=0) and fixed-column ETA / right-aligned countdown text
     for y_dot, (_, b), y_base, (eta_str, cd_str) in zip(dot_ys, positioned, label_baselines, row_strings):
-        c_dot, c_eta, c_cd, _ = _get_corridor_colors(b, text_pct=text_pct, gfx=g)
-        canvas.SetPixel(0, y_dot, c_dot.red, c_dot.green, c_dot.blue)
+        c_dot, c_eta, c_cd, _ = _get_corridor_colors(b, text_pct=text_pct, gfx=g, colors=cfg_colors)
+        canvas.SetPixel(
+            0,
+            y_dot,
+            int(round(c_dot.red * dot_scale)),
+            int(round(c_dot.green * dot_scale)),
+            int(round(c_dot.blue * dot_scale)),
+        )
 
         # Lane Tech ETA: 1-digit hour at x=10 (colon locked at x=14); 2-digit hour starts at x=6 (lit at 7..8)
         eta_x = (ETA_X - 4) if len(eta_str) >= 5 else ETA_X
@@ -1425,14 +1516,15 @@ def draw_corridor_tracker(
                 w_cd = _measure_bdf_text(f_sm, disp_cd)
                 g.DrawText(canvas, f_sm, 32 - w_cd, y_base, c_cd, disp_cd)
 
-def draw_classic_tracker(canvas, now, preds, has_error, fetch_done, gfx=None, f_lg=None):
+def draw_classic_tracker(canvas, now, preds, has_error, fetch_done, gfx=None, f_lg=None, colors=None):
     """Original large-font display with top 2 countdowns and 8-frame running stick figure."""
     g = gfx if gfx is not None else graphics
     f_main = f_lg if f_lg is not None else font
+    cfg_colors = colors if colors is not None else color_config
     # Draw current time at the top (baseline y=9)
     hh_str = now.strftime("%H")
     mm_str = now.strftime("%M")
-    c_time = g.Color(255, 180, 0) # Amber/Yellow
+    c_time = g.Color(*_hex_to_rgb(cfg_colors.get("clock"), (255, 180, 0)))
     
     # Draw hours
     w_hh = g.DrawText(canvas, f_main, 1, 9, c_time, hh_str)
@@ -1529,6 +1621,8 @@ def draw_tracker(canvas):
         mode = display_mode
         past_eta = show_past_eta
         txt_pct = text_brightness
+        colors_snap = dict(color_config)
+        dot_eff = bus_dot_effect
         sim_hm = demo_clock_hm if demo_mode is not None else None
 
     display_now = _get_demo_now(sim_hm) if sim_hm is not None else now
@@ -1542,9 +1636,11 @@ def draw_tracker(canvas):
             include_past_eta=past_eta,
             text_pct=txt_pct,
             use_gps_pos=gps_on,
+            colors=colors_snap,
+            dot_effect=dot_eff,
         )
     else:
-        draw_classic_tracker(canvas, display_now, preds, has_error, fetch_done)
+        draw_classic_tracker(canvas, display_now, preds, has_error, fetch_done, colors=colors_snap)
 
 _mirror_lock = threading.Lock()
 _mirror_ctx = None  # Lazy (FrameCanvas, graphics, font_lg, font_sm) for Web UI live preview
@@ -1587,6 +1683,8 @@ def _render_web_frame():
         mode = display_mode
         past_eta = show_past_eta
         txt_pct = text_brightness
+        colors_snap = dict(color_config)
+        dot_eff = bus_dot_effect
         sim_hm = demo_clock_hm if demo_mode is not None else None
 
     with _mirror_lock:
@@ -1606,9 +1704,20 @@ def _render_web_frame():
                     use_gps_pos=gps_on,
                     gfx=m_gfx,
                     f_sm_arg=m_sm,
+                    colors=colors_snap,
+                    dot_effect=dot_eff,
                 )
             else:
-                draw_classic_tracker(m_canvas, display_now, preds, has_error, fetch_done, gfx=m_gfx, f_lg=m_lg)
+                draw_classic_tracker(
+                    m_canvas,
+                    display_now,
+                    preds,
+                    has_error,
+                    fetch_done,
+                    gfx=m_gfx,
+                    f_lg=m_lg,
+                    colors=colors_snap,
+                )
 
         raw = bytearray(32 * 32 * 3)
         idx = 0
@@ -1929,7 +2038,7 @@ def _resolve_small_font_path():
 
 def main():
     global font, small_font, always_active, demo_mode, demo_label, fetch_error, first_fetch_done
-    global active_provider, display_mode, show_past_eta, use_gps, panel_brightness, text_brightness
+    global active_provider, display_mode, show_past_eta, use_gps, bus_dot_effect, color_config, panel_brightness, text_brightness
 
     args = _parse_args()
 
@@ -1946,6 +2055,10 @@ def main():
             show_past_eta = user_cfg["show_past_eta"]
         if "use_gps" in user_cfg:
             use_gps = user_cfg["use_gps"]
+        if "bus_dot_effect" in user_cfg:
+            bus_dot_effect = user_cfg["bus_dot_effect"]
+        if "colors" in user_cfg:
+            color_config = dict(user_cfg["colors"])
 
     if args.view is not None:
         display_mode = args.view

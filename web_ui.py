@@ -360,6 +360,48 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     display: block;
     border-radius: 4px;
   }
+  .color-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+    margin-top: 10px;
+  }
+  .color-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7px 9px;
+  }
+  .color-meta {
+    min-width: 0;
+  }
+  .color-name {
+    font-size: 0.78rem;
+    font-weight: 600;
+    line-height: 1.2;
+  }
+  .color-hex {
+    font-size: 0.68rem;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    text-transform: uppercase;
+  }
+  input[type="color"] {
+    width: 34px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  input[type="color"]::-webkit-color-swatch-wrapper { padding: 2px; }
+  input[type="color"]::-webkit-color-swatch { border: none; border-radius: 4px; }
 </style>
 </head>
 <body>
@@ -493,6 +535,60 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
   </section>
 
   <section class="card">
+    <div class="card-title">
+      <span>Colors &amp; Bus Dot</span>
+      <button type="button" class="mini-btn" id="btnResetColors">Reset Colors</button>
+    </div>
+
+    <div class="control-row">
+      <div>
+        <div class="control-label">Bus Dot Effect</div>
+        <div class="control-sub">Solid, smooth radiating brightness pulse, or flash</div>
+      </div>
+      <div class="seg" role="group" aria-label="Bus dot effect">
+        <button type="button" id="dotSolid" data-dot="solid">Solid</button>
+        <button type="button" id="dotPulse" data-dot="pulse">Pulse</button>
+        <button type="button" id="dotFlash" data-dot="flash">Flash</button>
+      </div>
+    </div>
+
+    <div class="color-grid">
+      <label class="color-item">
+        <span class="color-meta"><div class="color-name">Clock</div><div class="color-hex" id="hex_clock">#ffb400</div></span>
+        <input type="color" id="col_clock" data-color="clock" value="#ffb400">
+      </label>
+      <label class="color-item">
+        <span class="color-meta"><div class="color-name">Berteau Stop</div><div class="color-hex" id="hex_berteau">#1eafff</div></span>
+        <input type="color" id="col_berteau" data-color="berteau" value="#1eafff">
+      </label>
+      <label class="color-item">
+        <span class="color-meta"><div class="color-name">Past-Berteau Bus</div><div class="color-hex" id="hex_past_bus">#1eafff</div></span>
+        <input type="color" id="col_past_bus" data-color="past_bus" value="#1eafff">
+      </label>
+      <label class="color-item">
+        <span class="color-meta"><div class="color-name">Past-Berteau Lead</div><div class="color-hex" id="hex_past_leader">#0c4673</div></span>
+        <input type="color" id="col_past_leader" data-color="past_leader" value="#0c4673">
+      </label>
+      <label class="color-item">
+        <span class="color-meta"><div class="color-name">Lead: Wait (≥8m)</div><div class="color-hex" id="hex_leader_wait">#464b5a</div></span>
+        <input type="color" id="col_leader_wait" data-color="leader_wait" value="#464b5a">
+      </label>
+      <label class="color-item">
+        <span class="color-meta"><div class="color-name">Lead: Leave (4–7m)</div><div class="color-hex" id="hex_leader_leave">#005f19</div></span>
+        <input type="color" id="col_leader_leave" data-color="leader_leave" value="#005f19">
+      </label>
+      <label class="color-item">
+        <span class="color-meta"><div class="color-name">Lead: Hurry (2–3m)</div><div class="color-hex" id="hex_leader_hurry">#643700</div></span>
+        <input type="color" id="col_leader_hurry" data-color="leader_hurry" value="#643700">
+      </label>
+      <label class="color-item">
+        <span class="color-meta"><div class="color-name">Lead: Now (≤1m)</div><div class="color-hex" id="hex_leader_now">#640f0f</div></span>
+        <input type="color" id="col_leader_now" data-color="leader_now" value="#640f0f">
+      </label>
+    </div>
+  </section>
+
+  <section class="card">
     <div class="card-title"><span>Live &amp; Demo Modes</span></div>
     <div class="btn-grid">
       <button type="button" class="btn live-btn" id="modeLive">Live CTA Data</button>
@@ -571,18 +667,27 @@ function sendBrightnessDebounced() {
 function isDirty(s) {
   if (!s || !s.saved_config) return true;
   const c = s.saved_config;
+  const savedCols = c.colors || {};
+  const curCols = s.colors || {};
+  const defCols = s.default_colors || {};
+  const colorsChanged = Object.keys(curCols).some((k) => {
+    const sv = (savedCols[k] || defCols[k] || "").toLowerCase();
+    return sv !== (curCols[k] || "").toLowerCase();
+  });
   return (
     c.brightness !== s.brightness ||
     c.text_brightness !== s.text_brightness ||
     c.display_mode !== s.display_mode ||
     Boolean(c.show_past_eta) !== Boolean(s.show_past_eta) ||
     Boolean(c.use_gps) !== Boolean(s.use_gps) ||
+    (c.bus_dot_effect || "solid") !== (s.bus_dot_effect || "solid") ||
+    colorsChanged ||
     (c.provider && s.provider && c.provider !== "auto" && c.provider !== s.provider)
   );
 }
 
-function busDotColor(b) {
-  if (b.past_origin) return "#1eafff";
+function busDotColor(b, colors) {
+  if (b.past_origin) return (colors && colors.past_bus) || "#1eafff";
   if (b.text === "DUE" || b.sort_val <= 1) return "#ff3b3b";
   if (b.sort_val <= 3) return "#ff8700";
   if (b.sort_val <= 7) return "#00e64d";
@@ -596,6 +701,7 @@ function applyState(s) {
   const stop = s.stop_id || "8189";
   $("headerSub").textContent = `Route ${route} • Stop ${stop} → Lane Tech`;
   $("clockTag").textContent = s.display_clock || "--:--";
+  if (s.colors && s.colors.clock) $("clockTag").style.color = s.colors.clock;
   $("providerTag").textContent = (s.provider || "none").toUpperCase();
   $("configPath").textContent = s.config_path || "~/.config/cta-tracker/cta-tracker.json";
 
@@ -631,6 +737,21 @@ function applyState(s) {
   $("pastHide").classList.toggle("active", !s.show_past_eta);
   $("posGps").classList.toggle("active", Boolean(s.use_gps));
   $("posEta").classList.toggle("active", !s.use_gps);
+
+  const eff = s.bus_dot_effect || "solid";
+  $("dotSolid").classList.toggle("active", eff === "solid");
+  $("dotPulse").classList.toggle("active", eff === "pulse");
+  $("dotFlash").classList.toggle("active", eff === "flash");
+  syncFramePollRate(eff);
+
+  if (s.colors) {
+    Object.entries(s.colors).forEach(([k, hex]) => {
+      const inp = $(`col_${k}`);
+      const lbl = $(`hex_${k}`);
+      if (inp && document.activeElement !== inp) inp.value = hex;
+      if (lbl) lbl.textContent = hex;
+    });
+  }
 
   const avail = new Set(s.available_providers || []);
   $("provGtfs").disabled = !avail.has("gtfs");
@@ -670,7 +791,7 @@ function applyState(s) {
     busList.innerHTML = `<div class="empty-note">NONE — No upcoming buses</div>`;
   } else {
     busList.innerHTML = s.buses.map((b) => {
-      const color = busDotColor(b);
+      const color = busDotColor(b, s.colors);
       const label = b.past_origin ? "Past Berteau" : (b.text === "DUE" ? "<1 min" : `${b.text.replace("m", "")} min`);
       const eta = b.dest_eta ? `Lane Tech ${b.dest_eta}` : "";
       let gpsTag = "";
@@ -755,6 +876,25 @@ document.querySelectorAll("[data-past]").forEach((el) => {
 document.querySelectorAll("[data-gps]").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { use_gps: el.dataset.gps === "true" }));
 });
+document.querySelectorAll("[data-dot]").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/settings", { bus_dot_effect: el.dataset.dot }));
+});
+let colorTimer = null;
+document.querySelectorAll("[data-color]").forEach((el) => {
+  el.addEventListener("input", () => {
+    const key = el.dataset.color;
+    const val = el.value;
+    const lbl = $(`hex_${key}`);
+    if (lbl) lbl.textContent = val;
+    clearTimeout(colorTimer);
+    colorTimer = setTimeout(() => {
+      const patch = {};
+      patch[key] = val;
+      postJson("/api/settings", { colors: patch }).catch(console.error);
+    }, 65);
+  });
+});
+$("btnResetColors").addEventListener("click", () => postJson("/api/settings", { reset_colors: true }));
 document.querySelectorAll("[data-prov]").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { provider: el.dataset.prov }));
 });
@@ -887,10 +1027,21 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
+let frameIntervalId = null;
+let framePollMs = 500;
+function syncFramePollRate(eff) {
+  const desired = (eff && eff !== "solid") ? 200 : 500;
+  if (desired !== framePollMs || !frameIntervalId) {
+    framePollMs = desired;
+    if (frameIntervalId) clearInterval(frameIntervalId);
+    frameIntervalId = setInterval(pollFrame, framePollMs);
+  }
+}
+
 pollState();
 pollFrame();
 setInterval(pollState, 2000);
-setInterval(pollFrame, 500);
+syncFramePollRate("solid");
 </script>
 </body>
 </html>
