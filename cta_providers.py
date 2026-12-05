@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import gzip
 import json
+import struct
 import time
 import urllib.error
 import urllib.parse
@@ -26,7 +27,9 @@ except ImportError:
     requests = None
 
 BUSTIME_API_URL = "http://www.ctabustracker.com/bustime/api/v2/getpredictions"
+BUSTIME_VEHICLES_URL = "http://www.ctabustracker.com/bustime/api/v2/getvehicles"
 GTFS_TRIP_UPDATES_URL = "https://transitdata.transitchicago.com/GtfsRealtime/TripUpdates.pb"
+GTFS_VEHICLE_POSITIONS_URL = "https://transitdata.transitchicago.com/GtfsRealtime/VehiclePositions.pb"
 GTFS_SERVICE_ALERTS_URL = "https://transitdata.transitchicago.com/GtfsRealtime/ServiceAlerts.pb"
 
 # Informational CTA BusTime messages that indicate an empty schedule/feed rather than an API failure
@@ -55,6 +58,9 @@ class BusPrediction:
     past_origin: bool = False
     origin_seconds: float | None = None
     dest_seconds: float | None = None
+    lat: float | None = None
+    lon: float | None = None
+    gps_timestamp: int | None = None
     # Downstream stop_id -> predicted unix epoch timestamp along the same trip
     downstream_arrivals: dict[str, int] = field(default_factory=dict)
 
@@ -103,6 +109,7 @@ def _iter_pb_fields(buf: bytes, start: int = 0, end: int | None = None):
         elif wire_type == 5:  # 32-bit fixed/float
             if pos + 4 > end:
                 raise ValueError("Truncated 32-bit protobuf field")
+            yield field_num, 5, (pos, pos + 4)
             pos += 4
         elif wire_type == 1:  # 64-bit fixed/double
             if pos + 8 > end:
@@ -291,6 +298,104 @@ def parse_gtfs_trip_updates(
     return result
 
 
+def parse_gtfs_vehicle_positions(
+    pb_bytes: bytes,
+    route: str,
+) -> tuple[dict[str, tuple[float, float, int | None]], dict[str, tuple[float, float, int | None]]]:
+    """Parse GTFS-Realtime ``VehiclePositions.pb`` into ``(by_vehicle_id, by_trip_id)`` GPS maps."""
+    target_route = str(route).strip()
+    by_vid: dict[str, tuple[float, float, int | None]] = {}
+    by_trip: dict[str, tuple[float, float, int | None]] = {}
+
+    for fn, wt, val in _iter_pb_fields(pb_bytes):
+        if fn != 2 or wt != 2:
+            continue
+        for efn, ewt, eval_ in _iter_pb_fields(pb_bytes, *val):
+            if efn != 4 or ewt != 2:  # FeedEntity.vehicle
+                continue
+            route_id = ""
+            trip_id = ""
+            vehicle_id = ""
+            lat = None
+            lon = None
+            v_ts = None
+
+            for vfn, vwt, vval in _iter_pb_fields(pb_bytes, *eval_):
+                if vfn == 1 and vwt == 2:  # TripDescriptor
+                    for tfn, twt, tval in _iter_pb_fields(pb_bytes, *vval):
+                        if tfn == 1 and twt == 2:
+                            trip_id = pb_bytes[tval[0] : tval[1]].decode("utf-8", "replace").strip()
+                        elif tfn == 5 and twt == 2:
+                            route_id = pb_bytes[tval[0] : tval[1]].decode("utf-8", "replace").strip()
+                elif vfn == 8 and vwt == 2:  # VehicleDescriptor
+                    for dfn, dwt, dval in _iter_pb_fields(pb_bytes, *vval):
+                        if dfn == 1 and dwt == 2:
+                            vehicle_id = pb_bytes[dval[0] : dval[1]].decode("utf-8", "replace").strip()
+                elif vfn == 2 and vwt == 2:  # Position
+                    for pfn, pwt, pval in _iter_pb_fields(pb_bytes, *vval):
+                        if pfn == 1 and pwt == 5:
+                            lat = struct.unpack_from("<f", pb_bytes, pval[0])[0]
+                        elif pfn == 2 and pwt == 5:
+                            lon = struct.unpack_from("<f", pb_bytes, pval[0])[0]
+                elif vfn == 5 and vwt == 0:  # timestamp
+                    v_ts = vval
+
+            if route_id and route_id != target_route:
+                continue
+            if lat is None or lon is None:
+                continue
+            entry = (float(lat), float(lon), v_ts)
+            if vehicle_id:
+                by_vid[vehicle_id] = entry
+            if trip_id:
+                by_trip[trip_id] = entry
+
+    return by_vid, by_trip
+
+
+def parse_bustime_vehicles(data: dict) -> dict[str, tuple[float, float, int | None]]:
+    """Parse CTA BusTime v2 ``getvehicles`` JSON into ``{vid: (lat, lon, None)}``."""
+    resp = data.get("bustime-response") if isinstance(data, dict) else None
+    if not isinstance(resp, dict):
+        return {}
+    raw_vehs = resp.get("vehicle", [])
+    if isinstance(raw_vehs, dict):
+        raw_vehs = [raw_vehs]
+    by_vid: dict[str, tuple[float, float, int | None]] = {}
+    for v in raw_vehs:
+        if not isinstance(v, dict):
+            continue
+        vid = str(v.get("vid") or "").strip()
+        if not vid:
+            continue
+        try:
+            lat = float(v["lat"])
+            lon = float(v["lon"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        by_vid[vid] = (lat, lon, None)
+    return by_vid
+
+
+def _attach_gps(
+    preds: list[BusPrediction],
+    by_vid: dict[str, tuple[float, float, int | None]],
+    by_trip: dict[str, tuple[float, float, int | None]] | None = None,
+) -> None:
+    """Attach matching GPS coordinates onto ``BusPrediction`` entries in place."""
+    by_trip = by_trip or {}
+    for pred in preds:
+        pos = None
+        if pred.vehicle_id and pred.vehicle_id in by_vid:
+            pos = by_vid[pred.vehicle_id]
+        elif pred.uid and pred.uid in by_vid:
+            pos = by_vid[pred.uid]
+        elif pred.trip_id and pred.trip_id in by_trip:
+            pos = by_trip[pred.trip_id]
+        if pos is not None:
+            pred.lat, pred.lon, pred.gps_timestamp = pos
+
+
 # --- Legacy CTA BusTime v2 JSON Parser ---
 
 def parse_bustime_predictions(
@@ -434,28 +539,33 @@ def parse_bustime_predictions(
 # --- Pluggable Provider Classes ---
 
 class GtfsRealtimeProvider:
-    """CTA GTFS-Realtime ``TripUpdates.pb`` provider with gzip + HTTP 304 caching."""
+    """CTA GTFS-Realtime ``TripUpdates.pb`` (+ optional ``VehiclePositions.pb``) provider."""
 
     name = "gtfs"
 
-    def __init__(self, api_key: str, feed_url: str = GTFS_TRIP_UPDATES_URL):
+    def __init__(
+        self,
+        api_key: str,
+        feed_url: str = GTFS_TRIP_UPDATES_URL,
+        vehicles_url: str = GTFS_VEHICLE_POSITIONS_URL,
+    ):
         self.api_key = api_key
         self.feed_url = feed_url
-        self._last_modified: str | None = None
-        self._etag: str | None = None
-        self._cached_pb: bytes | None = None
+        self.vehicles_url = vehicles_url
+        self._cache: dict[str, tuple[str | None, str | None, bytes | None]] = {}
 
-    def _fetch_pb_bytes(self, timeout: int = 12) -> bytes:
-        sep = "&" if "?" in self.feed_url else "?"
-        url = f"{self.feed_url}{sep}key={urllib.parse.quote(self.api_key)}"
+    def _fetch_pb_bytes(self, url_base: str, timeout: int = 12) -> bytes:
+        sep = "&" if "?" in url_base else "?"
+        url = f"{url_base}{sep}key={urllib.parse.quote(self.api_key)}"
+        last_mod, etag, cached_pb = self._cache.get(url_base, (None, None, None))
         headers = {
             "Accept-Encoding": "gzip",
             "User-Agent": "cta-tracker/1.0",
         }
-        if self._last_modified and self._cached_pb is not None:
-            headers["If-Modified-Since"] = self._last_modified
-        if self._etag and self._cached_pb is not None:
-            headers["If-None-Match"] = self._etag
+        if last_mod and cached_pb is not None:
+            headers["If-Modified-Since"] = last_mod
+        if etag and cached_pb is not None:
+            headers["If-None-Match"] = etag
 
         req = urllib.request.Request(url, headers=headers)
         try:
@@ -463,15 +573,13 @@ class GtfsRealtimeProvider:
                 raw = resp.read()
                 enc = (resp.headers.get("Content-Encoding") or "").lower()
                 pb_bytes = gzip.decompress(raw) if enc == "gzip" else raw
-                if resp.headers.get("Last-Modified"):
-                    self._last_modified = resp.headers.get("Last-Modified")
-                if resp.headers.get("ETag"):
-                    self._etag = resp.headers.get("ETag")
-                self._cached_pb = pb_bytes
+                new_lm = resp.headers.get("Last-Modified") or last_mod
+                new_et = resp.headers.get("ETag") or etag
+                self._cache[url_base] = (new_lm, new_et, pb_bytes)
                 return pb_bytes
         except urllib.error.HTTPError as e:
-            if e.code == 304 and self._cached_pb is not None:
-                return self._cached_pb
+            if e.code == 304 and cached_pb is not None:
+                return cached_pb
             if e.code in (401, 403):
                 raise RuntimeError(f"CTA GTFS API key rejected (HTTP {e.code})") from e
             raise
@@ -483,15 +591,24 @@ class GtfsRealtimeProvider:
         timeout: int = 12,
         now_ts: float | None = None,
         dest_stop_id: str | None = None,
+        include_gps: bool = False,
     ) -> list[BusPrediction]:
-        pb_bytes = self._fetch_pb_bytes(timeout=timeout)
-        return parse_gtfs_trip_updates(
+        pb_bytes = self._fetch_pb_bytes(self.feed_url, timeout=timeout)
+        preds = parse_gtfs_trip_updates(
             pb_bytes,
             route=route,
             stop_id=stop_id,
             now_ts=now_ts,
             dest_stop_id=dest_stop_id,
         )
+        if include_gps and preds:
+            try:
+                vp_bytes = self._fetch_pb_bytes(self.vehicles_url, timeout=timeout)
+                by_vid, by_trip = parse_gtfs_vehicle_positions(vp_bytes, route=route)
+                _attach_gps(preds, by_vid, by_trip)
+            except Exception as e:
+                print(f"Warning: GTFS VehiclePositions fetch failed (using ETA fallback): {e}")
+        return preds
 
 
 class BusTimeProvider:
@@ -499,9 +616,24 @@ class BusTimeProvider:
 
     name = "bustime"
 
-    def __init__(self, api_key: str, api_url: str = BUSTIME_API_URL):
+    def __init__(
+        self,
+        api_key: str,
+        api_url: str = BUSTIME_API_URL,
+        vehicles_url: str = BUSTIME_VEHICLES_URL,
+    ):
         self.api_key = api_key
         self.api_url = api_url
+        self.vehicles_url = vehicles_url
+
+    def _get_json(self, url: str, params: dict, timeout: int) -> dict:
+        if requests is not None:
+            resp = requests.get(url, params=params, timeout=timeout)
+            resp.raise_for_status()
+            return resp.json()
+        query = urllib.parse.urlencode(params)
+        with urllib.request.urlopen(f"{url}?{query}", timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
     def fetch_predictions(
         self,
@@ -510,6 +642,7 @@ class BusTimeProvider:
         timeout: int = 10,
         now_ts: float | None = None,
         dest_stop_id: str | None = None,
+        include_gps: bool = False,
     ) -> list[BusPrediction]:
         stpid_param = f"{stop_id},{dest_stop_id}" if dest_stop_id else stop_id
         params = {
@@ -518,16 +651,19 @@ class BusTimeProvider:
             "stpid": stpid_param,
             "format": "json",
         }
-        if requests is not None:
-            resp = requests.get(self.api_url, params=params, timeout=timeout)
-            resp.raise_for_status()
-            data = resp.json()
-        else:
-            query = urllib.parse.urlencode(params)
-            with urllib.request.urlopen(f"{self.api_url}?{query}", timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-
-        return parse_bustime_predictions(data, origin_stop_id=stop_id, dest_stop_id=dest_stop_id)
+        data = self._get_json(self.api_url, params, timeout=timeout)
+        preds = parse_bustime_predictions(data, origin_stop_id=stop_id, dest_stop_id=dest_stop_id)
+        if include_gps and preds:
+            try:
+                v_data = self._get_json(
+                    self.vehicles_url,
+                    {"key": self.api_key, "rt": route, "format": "json"},
+                    timeout=timeout,
+                )
+                _attach_gps(preds, parse_bustime_vehicles(v_data))
+            except Exception as e:
+                print(f"Warning: BusTime getvehicles fetch failed (using ETA fallback): {e}")
+        return preds
 
 
 def create_provider(

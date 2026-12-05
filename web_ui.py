@@ -395,6 +395,17 @@ WEB_UI_HTML = """<!DOCTYPE html>
 
     <div class="control-row">
       <div>
+        <div class="control-label">Bus Position Mode</div>
+        <div class="control-sub">Scale corridor dots by live GPS (Lawrence → Addison) or ETA</div>
+      </div>
+      <div class="seg" role="group" aria-label="Bus position mode">
+        <button type="button" id="posEta" data-gps="false">ETA</button>
+        <button type="button" id="posGps" data-gps="true">GPS</button>
+      </div>
+    </div>
+
+    <div class="control-row">
+      <div>
         <div class="control-label">CTA API Provider</div>
         <div class="control-sub">Hot-swap live transit feed</div>
       </div>
@@ -499,6 +510,7 @@ function isDirty(s) {
     c.text_brightness !== s.text_brightness ||
     c.display_mode !== s.display_mode ||
     Boolean(c.show_past_eta) !== Boolean(s.show_past_eta) ||
+    Boolean(c.use_gps) !== Boolean(s.use_gps) ||
     (c.provider && s.provider && c.provider !== "auto" && c.provider !== s.provider)
   );
 }
@@ -551,6 +563,8 @@ function applyState(s) {
   $("viewClassic").classList.toggle("active", s.display_mode === "classic");
   $("pastShow").classList.toggle("active", Boolean(s.show_past_eta));
   $("pastHide").classList.toggle("active", !s.show_past_eta);
+  $("posGps").classList.toggle("active", Boolean(s.use_gps));
+  $("posEta").classList.toggle("active", !s.use_gps);
 
   const avail = new Set(s.available_providers || []);
   $("provGtfs").disabled = !avail.has("gtfs");
@@ -584,10 +598,12 @@ function applyState(s) {
       const color = busDotColor(b);
       const label = b.past_origin ? "Past Berteau" : (b.text === "DUE" ? "<1 min" : `${b.text.replace("m", "")} min`);
       const eta = b.dest_eta ? `Lane Tech ${b.dest_eta}` : "";
+      const gpsTag = (s.use_gps && b.has_gps) ? `<span style="font-size:0.68rem;color:var(--accent);border:1px solid rgba(30,175,255,0.4);border-radius:4px;padding:1px 4px;">GPS</span>` : "";
       return `<div class="bus-item">
         <div class="bus-left">
           <span class="dot" style="background:${color};"></span>
           <span>${eta || "Approaching"}</span>
+          ${gpsTag}
         </div>
         <span class="bus-cd" style="color:${color};">${label}</span>
       </div>`;
@@ -642,6 +658,9 @@ document.querySelectorAll("[data-view]").forEach((el) => {
 });
 document.querySelectorAll("[data-past]").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { show_past_eta: el.dataset.past === "true" }));
+});
+document.querySelectorAll("[data-gps]").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/settings", { use_gps: el.dataset.gps === "true" }));
 });
 document.querySelectorAll("[data-prov]").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { provider: el.dataset.prov }));

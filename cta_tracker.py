@@ -87,6 +87,7 @@ small_font = None
 active_provider = None
 display_mode = DISPLAY_MODE_DEFAULT if DISPLAY_MODE_DEFAULT in ("corridor", "classic") else "corridor"
 show_past_eta = os.environ.get("CTA_SHOW_PAST_ETA", "1").lower() not in ("0", "false", "no")
+use_gps = os.environ.get("CTA_USE_GPS", "0").lower() in ("1", "true", "yes")
 panel_brightness = DEFAULT_BRIGHTNESS
 text_brightness = DEFAULT_TEXT_BRIGHTNESS
 saved_config = {}
@@ -108,6 +109,12 @@ MATRIX_ROTATION = 270
 CORRIDOR_Y_TOP = 0
 CORRIDOR_Y_BERTEAU = 15
 CORRIDOR_Y_LANETECH = 30
+
+# Verified Western Ave southbound latitudes for optional GPS corridor positioning
+# Symmetrical 6-block segments (~0.75 mi each): 4800 N -> 4200 N -> 3600 N
+CORRIDOR_TOP_LAT = 41.968570       # Western & Lawrence (4800 N, y=0)
+CORRIDOR_BERTEAU_LAT = 41.957808   # Western & Berteau, stop 8189 (4200 N, y=15)
+CORRIDOR_LANETECH_LAT = 41.946802  # Western & Addison / Lane Tech (3600 N, y=30)
 
 def _resolve_runtime_user():
     """Return (username, groupname, uid, gid, home_dir) for config persistence & Pi privilege drop."""
@@ -172,6 +179,8 @@ def _normalize_config(raw):
         cfg["display_mode"] = raw["display_mode"]
     if isinstance(raw.get("show_past_eta"), bool):
         cfg["show_past_eta"] = raw["show_past_eta"]
+    if isinstance(raw.get("use_gps"), bool):
+        cfg["use_gps"] = raw["use_gps"]
     if raw.get("provider") in ("auto", "gtfs", "bustime"):
         cfg["provider"] = raw["provider"]
     return cfg
@@ -213,8 +222,21 @@ def save_user_config(cfg_dict):
     config_file_exists = True
     return path, norm
 
-def _compute_corridor_raw_y(bus_entry, now_ts):
-    """Compute raw continuous southward y-coordinate on Western Ave from ETA."""
+def _compute_corridor_raw_y(bus_entry, now_ts, use_gps_pos=None):
+    """Compute raw continuous southward y-coordinate on Western Ave from live GPS (when enabled) or ETA."""
+    if use_gps_pos is None:
+        use_gps_pos = use_gps
+    lat = bus_entry.get("lat") if use_gps_pos else None
+    if lat is not None:
+        lat = float(lat)
+        if bus_entry.get("past_origin"):
+            frac = (CORRIDOR_BERTEAU_LAT - lat) / (CORRIDOR_BERTEAU_LAT - CORRIDOR_LANETECH_LAT)
+            frac = max(0.0, min(1.0, frac))
+            return (CORRIDOR_Y_BERTEAU + 1) + frac * (CORRIDOR_Y_LANETECH - 1 - (CORRIDOR_Y_BERTEAU + 1))
+        frac = (CORRIDOR_TOP_LAT - lat) / (CORRIDOR_TOP_LAT - CORRIDOR_BERTEAU_LAT)
+        frac = max(0.0, min(1.0, frac))
+        return CORRIDOR_Y_TOP + frac * (CORRIDOR_Y_BERTEAU - CORRIDOR_Y_TOP)
+
     if bus_entry.get("past_origin"):
         dest_ep = bus_entry.get("dest_epoch")
         rem_sec = max(0.0, (dest_ep - now_ts)) if dest_ep else 135.0
@@ -310,15 +332,26 @@ def _update_predictions_locked(parsed_buses, now_ts=None):
             # Fallback ~4.5 min Berteau -> Addison/Lane Tech travel time if feed omits downstream stop
             if dest_ep is None and orig_ep is not None:
                 dest_ep = orig_ep + 270
+            lat = item.lat
+            lon = item.lon
+            gps_ts = item.gps_timestamp
             rich_preds.append(item)
         else:
             uid, formatted_time, sort_val = item
             past_origin = False
             orig_ep = int(now_ts + sort_val * 60) if sort_val < 99 else None
             dest_ep = (orig_ep + 270) if orig_ep is not None else None
+            lat = None
+            lon = None
+            gps_ts = None
 
         prev_entry = bus_cache.get(uid)
         prev_max_y = prev_entry.get("max_y") if prev_entry is not None else None
+        # Carry forward last known GPS fix if a poll temporarily missed VehiclePositions
+        if lat is None and prev_entry is not None and use_gps:
+            lat = prev_entry.get("lat")
+            lon = prev_entry.get("lon")
+            gps_ts = prev_entry.get("gps_ts")
         entry = {
             "uid": uid,
             "text": formatted_time,
@@ -326,6 +359,9 @@ def _update_predictions_locked(parsed_buses, now_ts=None):
             "past_origin": past_origin,
             "origin_epoch": orig_ep,
             "dest_epoch": dest_ep,
+            "lat": lat,
+            "lon": lon,
+            "gps_ts": gps_ts,
             "last_seen": now_ts,
         }
         entry["max_y"] = _clamp_monotonic_corridor_y(entry, _compute_corridor_raw_y(entry, now_ts), prev_max_y)
@@ -374,6 +410,7 @@ def fetch_cta_data():
             in_demo = demo_mode is not None
             provider = active_provider
             active = is_active_hours()
+            want_gps = use_gps
             if not active and not in_demo:
                 _reset_state_locked()
 
@@ -395,6 +432,7 @@ def fetch_cta_data():
                 ROUTE,
                 STOP_ID,
                 dest_stop_id=DEST_STOP_ID or None,
+                include_gps=want_gps,
             )
 
             with state_lock:
@@ -432,6 +470,7 @@ def _current_persisted_dict_locked():
         "text_brightness": int(text_brightness),
         "display_mode": display_mode,
         "show_past_eta": bool(show_past_eta),
+        "use_gps": bool(use_gps),
         "provider": active_provider.name if active_provider else "auto",
     }
 
@@ -454,6 +493,7 @@ def _build_state_payload_locked():
             "sort_val": b.get("sort_val", 99),
             "past_origin": bool(b.get("past_origin")),
             "dest_eta": dest_eta,
+            "has_gps": b.get("lat") is not None,
         })
 
     return {
@@ -467,6 +507,7 @@ def _build_state_payload_locked():
         "available_providers": _available_providers(),
         "display_mode": display_mode,
         "show_past_eta": bool(show_past_eta),
+        "use_gps": bool(use_gps),
         "brightness": int(panel_brightness),
         "text_brightness": int(text_brightness),
         "demo_mode": demo_mode,
@@ -484,7 +525,7 @@ def _build_state_payload_locked():
 
 def _apply_settings_locked(data):
     """Apply live settings updates under state_lock. Returns optional subtitle update string."""
-    global panel_brightness, text_brightness, display_mode, show_past_eta, active_provider
+    global panel_brightness, text_brightness, display_mode, show_past_eta, use_gps, active_provider
     global demo_mode, demo_clock_hm, demo_active_preset, demo_diag_state, demo_label, force_sleep, last_wakeup_time
 
     if "brightness" in data and data["brightness"] is not None:
@@ -495,6 +536,16 @@ def _apply_settings_locked(data):
         display_mode = data["display_mode"]
     if "show_past_eta" in data and isinstance(data["show_past_eta"], bool):
         show_past_eta = data["show_past_eta"]
+    if "use_gps" in data and isinstance(data["use_gps"], bool):
+        if use_gps != data["use_gps"]:
+            use_gps = data["use_gps"]
+            # Clear previous mode's high-water mark so dots immediately reflect GPS vs ETA
+            for cached in bus_cache.values():
+                cached.pop("max_y", None)
+            for cb in corridor_buses:
+                cb.pop("max_y", None)
+            if demo_mode is None:
+                wakeup_event.set()
     if data.get("provider") in ("gtfs", "bustime"):
         req_prov = data["provider"]
         if req_prov not in _available_providers():
@@ -693,6 +744,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
                 bright = int(panel_brightness)
                 t_bright = int(text_brightness)
                 past_eta = bool(show_past_eta)
+                gps_on = bool(use_gps)
             self._send_json(200, {
                 "uptime_seconds": round(time.time() - start_time, 1),
                 "active_hours": active,
@@ -701,6 +753,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
                 "brightness": bright,
                 "text_brightness": t_bright,
                 "show_past_eta": past_eta,
+                "use_gps": gps_on,
             })
             return
 
@@ -963,12 +1016,14 @@ def _solve_non_overlapping_rows(ideal_ys, min_y=10, max_y=30, min_gap=7):
 
     return [int(round(y)) for y in ys]
 
-def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, include_past_eta=True, text_pct=None):
+def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, include_past_eta=True, text_pct=None, use_gps_pos=None):
     """Draws the Western Ave North->South corridor (top -> Berteau midpoint -> Lane Tech bottom)."""
     f_sm = small_font if small_font is not None else font
     now_ts = now.timestamp()
     if text_pct is None:
         text_pct = text_brightness
+    if use_gps_pos is None:
+        use_gps_pos = use_gps
 
     # 1. Top-Right Clock (baseline y=5 -> lit rows y=0..4 in hzeller BDF coords); top-left stays open for Western Ave
     h_str, m_str = _format_12h_hm(now)
@@ -1019,7 +1074,7 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
         return
 
     def _compute_y_dot(b):
-        raw_y = _compute_corridor_raw_y(b, now_ts)
+        raw_y = _compute_corridor_raw_y(b, now_ts, use_gps_pos=use_gps_pos)
         max_y = b.get("max_y")
         if max_y is not None:
             return int(round(_clamp_monotonic_corridor_y(b, raw_y, max_y)))
@@ -1293,6 +1348,7 @@ def draw_tracker(canvas):
 
         preds = list(predictions)
         now_ts = now.timestamp()
+        gps_on = use_gps
         corridor_list = []
         for b in corridor_buses:
             snap = dict(b)
@@ -1300,7 +1356,7 @@ def draw_tracker(canvas):
                 uid = snap.get("uid")
                 cached = bus_cache.get(uid)
                 prev_y = cached.get("max_y") if cached is not None else snap.get("max_y")
-                eff_y = _clamp_monotonic_corridor_y(snap, _compute_corridor_raw_y(snap, now_ts), prev_y)
+                eff_y = _clamp_monotonic_corridor_y(snap, _compute_corridor_raw_y(snap, now_ts, use_gps_pos=gps_on), prev_y)
                 if cached is not None:
                     cached["max_y"] = eff_y
                 snap["max_y"] = eff_y
@@ -1322,6 +1378,7 @@ def draw_tracker(canvas):
             fetch_done,
             include_past_eta=past_eta,
             text_pct=txt_pct,
+            use_gps_pos=gps_on,
         )
     else:
         draw_classic_tracker(canvas, display_now, preds, has_error, fetch_done)
@@ -1374,7 +1431,8 @@ def _update_emulator_subtitle(mode_label):
     if set_window_subtitle is not None:
         view_tag = "Corridor" if display_mode == "corridor" else "Classic"
         past_tag = "+PastETA" if (display_mode == "corridor" and show_past_eta) else ""
-        set_window_subtitle(f"[{view_tag}{past_tag}] {mode_label}  [V View | B PastETA | 1-6 Presets | A Auto | L Live | P API | S Sleep | Q Quit]")
+        gps_tag = "+GPS" if (display_mode == "corridor" and use_gps) else ""
+        set_window_subtitle(f"[{view_tag}{past_tag}{gps_tag}] {mode_label}  [V View | B PastETA | G GPS | 1-6 Presets | A Auto | L Live | P API | S Sleep | Q Quit]")
 
 def _step_auto_demo():
     """Updates simulated buses smoothly cruising down Western Ave across Berteau to Lane Tech."""
@@ -1416,6 +1474,12 @@ def _handle_emulator_key(ch):
         if key == "b":
             with state_lock:
                 label = _apply_settings_locked({"show_past_eta": not show_past_eta})
+            _update_emulator_subtitle(label)
+            return
+
+        if key == "g":
+            with state_lock:
+                label = _apply_settings_locked({"use_gps": not use_gps})
             _update_emulator_subtitle(label)
             return
 
@@ -1552,6 +1616,19 @@ def _parse_args(argv=None):
         help="In corridor view, hide ETA text after a bus passes Berteau (show blue dot only)",
     )
     parser.add_argument(
+        "--use-gps",
+        dest="use_gps",
+        action="store_true",
+        default=None,
+        help="Scale Western Ave bus positions from live vehicle GPS coordinates (Lawrence -> Berteau -> Addison)",
+    )
+    parser.add_argument(
+        "--no-gps",
+        dest="use_gps",
+        action="store_false",
+        help="Scale Western Ave bus positions from arrival ETA instead of GPS",
+    )
+    parser.add_argument(
         "--emulate",
         action="store_true",
         help="Force local desktop LED matrix emulator window",
@@ -1609,7 +1686,7 @@ def _resolve_small_font_path():
 
 def main():
     global font, small_font, always_active, demo_mode, demo_label, fetch_error, first_fetch_done
-    global active_provider, display_mode, show_past_eta, panel_brightness, text_brightness
+    global active_provider, display_mode, show_past_eta, use_gps, panel_brightness, text_brightness
 
     args = _parse_args()
 
@@ -1624,11 +1701,15 @@ def main():
             display_mode = user_cfg["display_mode"]
         if "show_past_eta" in user_cfg:
             show_past_eta = user_cfg["show_past_eta"]
+        if "use_gps" in user_cfg:
+            use_gps = user_cfg["use_gps"]
 
     if args.view is not None:
         display_mode = args.view
     if args.show_past_eta is not None:
         show_past_eta = args.show_past_eta
+    if args.use_gps is not None:
+        use_gps = args.use_gps
     if args.brightness is not None:
         panel_brightness = max(5, min(100, args.brightness))
     if args.text_brightness is not None:
