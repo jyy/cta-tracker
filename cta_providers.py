@@ -9,6 +9,8 @@ Supports driving the LED matrix from either:
    (``http://www.ctabustracker.com/bustime/api/v2/getpredictions``).
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from datetime import datetime
 import gzip

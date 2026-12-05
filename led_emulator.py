@@ -233,7 +233,8 @@ class _GraphicsNamespace:
             if glyph is None:
                 continue
 
-            top_y = y - glyph.bbx_yoff - glyph.bbx_h + 1
+            # Match hzeller/rpi-rgb-led-matrix lib/bdf-font.cc: y_pos = y - g->height - g->y_offset
+            top_y = y - glyph.bbx_yoff - glyph.bbx_h
             left_x = x + glyph.bbx_xoff
             w = glyph.bbx_w
 

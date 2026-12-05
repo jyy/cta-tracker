@@ -520,7 +520,7 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
     f_sm = small_font if small_font is not None else font
     now_ts = now.timestamp()
 
-    # 1. Top-Right Clock (baseline y=4, occupies y=0..4); top-left stays open for full-height Western Ave
+    # 1. Top-Right Clock (baseline y=5 -> lit rows y=0..4 in hzeller BDF coords); top-left stays open for Western Ave
     h_str, m_str = _format_12h_hm(now)
     c_clock = graphics.Color(255, 180, 0)
     c_colon = c_clock if now.second % 2 == 0 else graphics.Color(55, 38, 0)
@@ -528,9 +528,9 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
     w_col = graphics.DrawText(canvas, f_sm, 0, -10, c_colon, ":")
     w_m = _measure_bdf_text(f_sm, m_str)
     clock_x = 32 - (w_h + w_col + w_m)
-    graphics.DrawText(canvas, f_sm, clock_x, 4, c_clock, h_str)
-    graphics.DrawText(canvas, f_sm, clock_x + w_h, 4, c_colon, ":")
-    graphics.DrawText(canvas, f_sm, clock_x + w_h + w_col, 4, c_clock, m_str)
+    graphics.DrawText(canvas, f_sm, clock_x, 5, c_clock, h_str)
+    graphics.DrawText(canvas, f_sm, clock_x + w_h, 5, c_colon, ":")
+    graphics.DrawText(canvas, f_sm, clock_x + w_h + w_col, 5, c_clock, m_str)
 
     # 2. Full-Height Western Ave Vertical Corridor on leftmost column (x=0, y=0..30)
     # Top (y=0): ~15m north of Berteau | Midpoint (y=15): Berteau | Bottom (y=30..31): Lane Tech 2x2
@@ -559,13 +559,13 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
 
     # 3. Diagnostic states if no buses
     if has_error:
-        graphics.DrawText(canvas, f_sm, 10, 17, graphics.Color(255, 40, 40), "ERR")
+        graphics.DrawText(canvas, f_sm, 10, 18, graphics.Color(255, 40, 40), "ERR")
         return
     if not fetch_done:
-        graphics.DrawText(canvas, f_sm, 10, 17, graphics.Color(110, 115, 130), "LOAD")
+        graphics.DrawText(canvas, f_sm, 10, 18, graphics.Color(110, 115, 130), "LOAD")
         return
     if not corridor_list:
-        graphics.DrawText(canvas, f_sm, 10, 17, graphics.Color(110, 115, 130), "NONE")
+        graphics.DrawText(canvas, f_sm, 10, 18, graphics.Color(110, 115, 130), "NONE")
         return
 
     def _compute_y_dot(b):
@@ -617,11 +617,11 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
     )
     dot_ys = [y_top] * len(pinned_top) + in_corridor_ys
 
-    # Solve centered non-overlapping baseline y positions for text rows (glyphs occupy baseline-4 .. baseline)
-    # min_y=10 keeps 1px dark margin below header (y=0..4); min_gap=6 keeps 1px dark row between bunched rows
-    # while spaced-out buses naturally sit at their true y_dot positions.
-    ideal_baselines = [dy + 2 for dy in dot_ys]
-    label_baselines = _solve_non_overlapping_rows(ideal_baselines, min_y=10, max_y=31, min_gap=6)
+    # Solve centered non-overlapping baseline y positions for text rows (hzeller BDF: lit rows baseline-5 .. baseline-1)
+    # min_y=11 keeps 1px dark margin (y=5) below clock (y=0..4); max_y=32 puts bottom row at y=27..31;
+    # min_gap=6 keeps 1px dark row between bunched rows while spaced-out buses sit at their true y_dot positions.
+    ideal_baselines = [dy + 3 for dy in dot_ys]
+    label_baselines = _solve_non_overlapping_rows(ideal_baselines, min_y=11, max_y=32, min_gap=6)
 
     # Fixed tabular columns across x=0..31 (9px gutter x=1..9 between corridor x=0 and hour x=10):
     #   x=0     : Western Ave spine + 1px bus dots
@@ -646,7 +646,7 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
     # For 1-digit hours (ETA at x=10), bends span {2..8} centered at 5 -> clean (7, 5, 3) staircase
     # leaving x=2 dark next to the Berteau tick and x=8..9 clear before the hour digit.
     # For 2-digit hours (leading '1' at x=7..8), bends span {2..5} (4 columns for up to 3 buses).
-    label_mids = [yb - 2 for yb in label_baselines]
+    label_mids = [yb - 3 for yb in label_baselines]
     n_buses = len(dot_ys)
     leader_colors = [_get_corridor_colors(b)[3] for _, b in positioned]
     color_keys = [(c.red, c.green, c.blue) for c in leader_colors]
