@@ -339,6 +339,27 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     padding: 8px 13px;
     font-size: 0.82rem;
   }
+  .matrix-wrap {
+    display: flex;
+    justify-content: center;
+    margin-bottom: 12px;
+  }
+  .matrix-bezel {
+    background: #07080b;
+    border: 2px solid #232a38;
+    border-radius: 10px;
+    padding: 8px;
+    box-shadow: inset 0 0 14px rgba(0, 0, 0, 0.85), 0 4px 16px rgba(0, 0, 0, 0.45);
+    line-height: 0;
+  }
+  #ledCanvas {
+    width: 256px;
+    height: 256px;
+    max-width: min(256px, calc(100vw - 80px));
+    max-height: min(256px, calc(100vw - 80px));
+    display: block;
+    border-radius: 4px;
+  }
 </style>
 </head>
 <body>
@@ -361,6 +382,11 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         <span id="providerTag" style="color:var(--muted);">—</span>
         <span id="clockTag" style="color:var(--amber);font-variant-numeric:tabular-nums;">--:--</span>
       </span>
+    </div>
+    <div class="matrix-wrap">
+      <div class="matrix-bezel">
+        <canvas id="ledCanvas" width="256" height="256" aria-label="Live 32x32 LED matrix preview"></canvas>
+      </div>
     </div>
     <div class="bus-list" id="busList">
       <div class="empty-note">Loading board state…</div>
@@ -524,6 +550,7 @@ async function postJson(url, payload) {
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || "Request failed");
   applyState(data);
+  pollFrame();
   return data;
 }
 
@@ -738,6 +765,7 @@ $("btnWake").addEventListener("click", async () => {
     const msg = (await res.text()).trim();
     if (msg) $("wakeupSub").textContent = msg;
     await pollState();
+    await pollFrame();
   } catch (e) {
     console.error(e);
   }
@@ -771,15 +799,98 @@ $("btnSave").addEventListener("click", async () => {
 $("btnRevert").addEventListener("click", () => postJson("/api/reload_config", {}));
 $("btnClearLogs").addEventListener("click", () => postJson("/api/clear_logs", {}));
 
+const ledCanvas = $("ledCanvas");
+const ledCtx = ledCanvas.getContext("2d");
+let frameInFlight = false;
+
+function drawLedFrame(frame) {
+  const w = frame.w || 32;
+  const h = frame.h || 32;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const cssSize = ledCanvas.clientWidth || 256;
+  const pxSize = Math.round(cssSize * dpr);
+  if (ledCanvas.width !== pxSize || ledCanvas.height !== pxSize) {
+    ledCanvas.width = pxSize;
+    ledCanvas.height = pxSize;
+  }
+
+  const ctx = ledCtx;
+  ctx.fillStyle = "#07080b";
+  ctx.fillRect(0, 0, pxSize, pxSize);
+
+  const bin = atob(frame.rgb_b64 || "");
+  const cell = pxSize / w;
+  const radius = cell * 0.40;
+  const bScale = 0.22 + 0.78 * (Math.max(5, Math.min(100, frame.brightness || 45)) / 100.0);
+
+  // Pass 1: unlit dark diode lenses
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#13161e";
+  for (let y = 0; y < h; y++) {
+    const cy = (y + 0.5) * cell;
+    for (let x = 0; x < w; x++) {
+      ctx.beginPath();
+      ctx.arc((x + 0.5) * cell, cy, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Pass 2: lit LEDs with subtle optical bloom
+  for (let y = 0; y < h; y++) {
+    const cy = (y + 0.5) * cell;
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 3;
+      const r = bin.charCodeAt(idx) || 0;
+      const g = bin.charCodeAt(idx + 1) || 0;
+      const b = bin.charCodeAt(idx + 2) || 0;
+      if (r === 0 && g === 0 && b === 0) continue;
+
+      const er = Math.min(255, Math.round(Math.pow(r / 255, 0.76) * 255 * bScale));
+      const eg = Math.min(255, Math.round(Math.pow(g / 255, 0.76) * 255 * bScale));
+      const eb = Math.min(255, Math.round(Math.pow(b / 255, 0.76) * 255 * bScale));
+      const color = `rgb(${er},${eg},${eb})`;
+      ctx.fillStyle = color;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = cell * 0.55;
+      ctx.beginPath();
+      ctx.arc((x + 0.5) * cell, cy, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.shadowBlur = 0;
+}
+
+async function pollFrame() {
+  if (document.hidden || frameInFlight) return;
+  frameInFlight = true;
+  try {
+    const res = await fetch("/api/frame");
+    if (res.ok) drawLedFrame(await res.json());
+  } catch (_) {
+  } finally {
+    frameInFlight = false;
+  }
+}
+
 async function pollState() {
+  if (document.hidden) return;
   try {
     const res = await fetch("/api/state");
     if (res.ok) applyState(await res.json());
   } catch (_) {}
 }
 
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    pollState();
+    pollFrame();
+  }
+});
+
 pollState();
+pollFrame();
 setInterval(pollState, 2000);
+setInterval(pollFrame, 500);
 </script>
 </body>
 </html>

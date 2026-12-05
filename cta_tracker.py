@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 from collections import deque
 import time
 import json
@@ -837,6 +838,14 @@ class WakeupHandler(BaseHTTPRequestHandler):
             self._send_json(200, payload)
             return
 
+        if path == "/api/frame":
+            try:
+                frame = _render_web_frame()
+                self._send_json(200, frame)
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -921,7 +930,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         # Some HTTP switches (and health checks) send HEAD instead of GET.
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/wakeup", "/status", "/api/state"):
+        if path in ("/", "/wakeup", "/status", "/api/state", "/api/frame"):
             self.send_response(200)
         else:
             self.send_response(404)
@@ -941,21 +950,23 @@ def run_http_server():
     except Exception as e:
         print(f"Failed to start HTTP server: {e}")
 
-def get_pred_color(pred_str):
+def get_pred_color(pred_str, gfx=None):
+    g = gfx if gfx is not None else graphics
     if pred_str == "DUE":
-        return graphics.Color(255, 0, 0), graphics.Color(125, 0, 0), graphics.Color(160, 0, 0)
+        return g.Color(255, 0, 0), g.Color(125, 0, 0), g.Color(160, 0, 0)
     
     val_str = pred_str.replace("m", "")
     if val_str.isdigit():
         val = int(val_str)
         if val <= 10:
-            return graphics.Color(255, 0, 0), graphics.Color(125, 0, 0), graphics.Color(160, 0, 0)
+            return g.Color(255, 0, 0), g.Color(125, 0, 0), g.Color(160, 0, 0)
         elif val <= 15:
-            return graphics.Color(0, 255, 0), graphics.Color(0, 125, 0), graphics.Color(0, 160, 0)
+            return g.Color(0, 255, 0), g.Color(0, 125, 0), g.Color(0, 160, 0)
             
-    return graphics.Color(255, 255, 255), graphics.Color(125, 125, 125), graphics.Color(160, 160, 160)
+    return g.Color(255, 255, 255), g.Color(125, 125, 125), g.Color(160, 160, 160)
 
-def draw_stick_figure_large(canvas, cx, y, frame_idx, color_bright, color_dim_leg, color_dim_arm):
+def draw_stick_figure_large(canvas, cx, y, frame_idx, color_bright, color_dim_leg, color_dim_arm, gfx=None):
+    g = gfx if gfx is not None else graphics
     # 8-frame animation data
     # (lfx, lfy, ltx, lty, rfx, rfy, rtx, rty, lhx, lhy, rhx, rhy, h_off)
     frames = [
@@ -976,20 +987,20 @@ def draw_stick_figure_large(canvas, cx, y, frame_idx, color_bright, color_dim_le
     
     # 1. Background Limbs (Right Arm & Leg - Drawn first and dimmed)
     # The arm gets a slightly brighter dim color to compensate for being 1-pixel thin
-    graphics.DrawLine(canvas, cx, sy, cx+rhx, y+rhy, color_dim_arm) # R Arm
-    graphics.DrawLine(canvas, cx, y-7, cx+rfx, y+rfy, color_dim_leg) # R Leg
-    graphics.DrawLine(canvas, cx+rfx, y+rfy, cx+rtx, y+rty, color_dim_leg) # R Foot
+    g.DrawLine(canvas, cx, sy, cx+rhx, y+rhy, color_dim_arm) # R Arm
+    g.DrawLine(canvas, cx, y-7, cx+rfx, y+rfy, color_dim_leg) # R Leg
+    g.DrawLine(canvas, cx+rfx, y+rfy, cx+rtx, y+rty, color_dim_leg) # R Foot
     
     # 2. Head & Body (Foreground - Bright)
-    graphics.DrawLine(canvas, cx-1, hy-2, cx+1, hy-2, color_bright)
-    graphics.DrawLine(canvas, cx-1, hy-1, cx+1, hy-1, color_bright)
-    graphics.DrawLine(canvas, cx-1, hy,   cx+1, hy,   color_bright)
-    graphics.DrawLine(canvas, cx, hy+1, cx, y-7, color_bright) # Spine
+    g.DrawLine(canvas, cx-1, hy-2, cx+1, hy-2, color_bright)
+    g.DrawLine(canvas, cx-1, hy-1, cx+1, hy-1, color_bright)
+    g.DrawLine(canvas, cx-1, hy,   cx+1, hy,   color_bright)
+    g.DrawLine(canvas, cx, hy+1, cx, y-7, color_bright) # Spine
     
     # 3. Foreground Limbs (Left Arm & Leg - Bright)
-    graphics.DrawLine(canvas, cx, sy, cx+lhx, y+lhy, color_bright) # L Arm
-    graphics.DrawLine(canvas, cx, y-7, cx+lfx, y+lfy, color_bright) # L Leg
-    graphics.DrawLine(canvas, cx+lfx, y+lfy, cx+ltx, y+lty, color_bright) # L Foot
+    g.DrawLine(canvas, cx, sy, cx+lhx, y+lhy, color_bright) # L Arm
+    g.DrawLine(canvas, cx, y-7, cx+lfx, y+lfy, color_bright) # L Leg
+    g.DrawLine(canvas, cx+lfx, y+lfy, cx+ltx, y+lty, color_bright) # L Foot
 
 def _measure_bdf_text(bdf_font, text):
     """Return rendered pixel width (excluding trailing 1px inter-char gap) for BDF text."""
@@ -1008,20 +1019,22 @@ def _format_12h_hm(dt_obj):
 BERTEAU_BLUE = (30, 175, 255)
 BERTEAU_BLUE_LEADER = (12, 70, 115)
 
-def _scale_color(r, g, b, pct):
+def _scale_color(r, g, b, pct, gfx=None):
     """Scale an RGB color by percentage (e.g. 30..100%) to tame small-font LED blooming."""
+    g_mod = gfx if gfx is not None else graphics
     s = max(0.20, min(1.0, float(pct) / 100.0))
-    return graphics.Color(int(round(r * s)), int(round(g * s)), int(round(b * s)))
+    return g_mod.Color(int(round(r * s)), int(round(g * s)), int(round(b * s)))
 
-def _get_corridor_colors(bus_entry, text_pct=100):
+def _get_corridor_colors(bus_entry, text_pct=100, gfx=None):
     """Return (dot_color, eta_color, countdown_color, leader_color) framed around leaving for Berteau."""
+    g = gfx if gfx is not None else graphics
     if bus_entry.get("past_origin"):
         # Already passed Berteau, cruising south to Lane Tech (same bright blue as Berteau stop)
         return (
-            graphics.Color(*BERTEAU_BLUE),
-            _scale_color(*BERTEAU_BLUE, text_pct),
-            graphics.Color(0, 0, 0),
-            graphics.Color(*BERTEAU_BLUE_LEADER),
+            g.Color(*BERTEAU_BLUE),
+            _scale_color(*BERTEAU_BLUE, text_pct, gfx=g),
+            g.Color(0, 0, 0),
+            g.Color(*BERTEAU_BLUE_LEADER),
         )
 
     pred_str = bus_entry.get("text", "")
@@ -1030,34 +1043,34 @@ def _get_corridor_colors(bus_entry, text_pct=100):
     if 4 <= mins <= 7:
         # Ideal walk-out-the-door window (centered on 5-6 min) -> Bright Green
         return (
-            graphics.Color(0, 255, 50),
-            _scale_color(0, 255, 50, text_pct),
-            _scale_color(0, 255, 50, text_pct),
-            graphics.Color(0, 95, 25),
+            g.Color(0, 255, 50),
+            _scale_color(0, 255, 50, text_pct, gfx=g),
+            _scale_color(0, 255, 50, text_pct, gfx=g),
+            g.Color(0, 95, 25),
         )
     if 2 <= mins <= 3:
         # Tight / jog to stop -> Warm Orange/Amber
         return (
-            graphics.Color(255, 135, 0),
-            _scale_color(255, 145, 0, text_pct),
-            _scale_color(255, 135, 0, text_pct),
-            graphics.Color(100, 55, 0),
+            g.Color(255, 135, 0),
+            _scale_color(255, 145, 0, text_pct, gfx=g),
+            _scale_color(255, 135, 0, text_pct, gfx=g),
+            g.Color(100, 55, 0),
         )
     if mins <= 1:
         # At Berteau now / too late to leave house -> Red
         return (
-            graphics.Color(255, 35, 35),
-            _scale_color(255, 50, 50, text_pct),
-            _scale_color(255, 35, 35, text_pct),
-            graphics.Color(100, 15, 15),
+            g.Color(255, 35, 35),
+            _scale_color(255, 50, 50, text_pct, gfx=g),
+            _scale_color(255, 35, 35, text_pct, gfx=g),
+            g.Color(100, 15, 15),
         )
 
     # >= 8m away: Wait inside / heads-up -> Crisp White
     return (
-        graphics.Color(225, 235, 255),
-        _scale_color(235, 240, 255, text_pct),
-        _scale_color(180, 195, 225, text_pct),
-        graphics.Color(70, 75, 90),
+        g.Color(225, 235, 255),
+        _scale_color(235, 240, 255, text_pct, gfx=g),
+        _scale_color(180, 195, 225, text_pct, gfx=g),
+        g.Color(70, 75, 90),
     )
 
 def _solve_non_overlapping_rows(ideal_ys, min_y=10, max_y=30, min_gap=7):
@@ -1102,9 +1115,21 @@ def _solve_non_overlapping_rows(ideal_ys, min_y=10, max_y=30, min_gap=7):
 
     return [int(round(y)) for y in ys]
 
-def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, include_past_eta=True, text_pct=None, use_gps_pos=None):
+def draw_corridor_tracker(
+    canvas,
+    now,
+    corridor_list,
+    has_error,
+    fetch_done,
+    include_past_eta=True,
+    text_pct=None,
+    use_gps_pos=None,
+    gfx=None,
+    f_sm_arg=None,
+):
     """Draws the Western Ave North->South corridor (top -> Berteau midpoint -> Lane Tech bottom)."""
-    f_sm = small_font if small_font is not None else font
+    g = gfx if gfx is not None else graphics
+    f_sm = f_sm_arg if f_sm_arg is not None else (small_font if small_font is not None else font)
     now_ts = now.timestamp()
     if text_pct is None:
         text_pct = text_brightness
@@ -1113,15 +1138,15 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
 
     # 1. Top-Right Clock (baseline y=5 -> lit rows y=0..4 in hzeller BDF coords); top-left stays open for Western Ave
     h_str, m_str = _format_12h_hm(now)
-    c_clock = _scale_color(255, 180, 0, text_pct)
-    c_colon = c_clock if now.second % 2 == 0 else _scale_color(55, 38, 0, text_pct)
-    w_h = graphics.DrawText(canvas, f_sm, 0, -10, c_clock, h_str)  # Measure off-canvas
-    w_col = graphics.DrawText(canvas, f_sm, 0, -10, c_colon, ":")
+    c_clock = _scale_color(255, 180, 0, text_pct, gfx=g)
+    c_colon = c_clock if now.second % 2 == 0 else _scale_color(55, 38, 0, text_pct, gfx=g)
+    w_h = g.DrawText(canvas, f_sm, 0, -10, c_clock, h_str)  # Measure off-canvas
+    w_col = g.DrawText(canvas, f_sm, 0, -10, c_colon, ":")
     w_m = _measure_bdf_text(f_sm, m_str)
     clock_x = 32 - (w_h + w_col + w_m)
-    graphics.DrawText(canvas, f_sm, clock_x, 5, c_clock, h_str)
-    graphics.DrawText(canvas, f_sm, clock_x + w_h, 5, c_colon, ":")
-    graphics.DrawText(canvas, f_sm, clock_x + w_h + w_col, 5, c_clock, m_str)
+    g.DrawText(canvas, f_sm, clock_x, 5, c_clock, h_str)
+    g.DrawText(canvas, f_sm, clock_x + w_h, 5, c_colon, ":")
+    g.DrawText(canvas, f_sm, clock_x + w_h + w_col, 5, c_clock, m_str)
 
     # 2. Full-Height Western Ave Vertical Corridor on leftmost column (x=0, y=0..30)
     # Top (y=0): ~15m north of Berteau | Midpoint (y=15): Berteau | Bottom (y=30..31): Lane Tech 2x2
@@ -1129,16 +1154,16 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
     y_berteau = CORRIDOR_Y_BERTEAU
     y_lanetech = CORRIDOR_Y_LANETECH
 
-    c_road = graphics.Color(45, 52, 68)
-    graphics.DrawLine(canvas, 0, y_top, 0, y_lanetech, c_road)
+    c_road = g.Color(45, 52, 68)
+    g.DrawLine(canvas, 0, y_top, 0, y_lanetech, c_road)
 
     # Berteau midpoint cross-street tick (y=15, x=0..1) in bright blue
-    c_berteau = graphics.Color(*BERTEAU_BLUE)
-    graphics.DrawLine(canvas, 0, y_berteau, 1, y_berteau, c_berteau)
+    c_berteau = g.Color(*BERTEAU_BLUE)
+    g.DrawLine(canvas, 0, y_berteau, 1, y_berteau, c_berteau)
 
     # Lane Tech Myrtle Green & Old Gold 2x2 checkerboard at bottom (x=0..1, y=30..31)
-    c_lt_green = graphics.Color(0, 155, 65)
-    c_lt_gold = graphics.Color(235, 180, 15)
+    c_lt_green = g.Color(0, 155, 65)
+    c_lt_gold = g.Color(235, 180, 15)
 
     def _draw_lanetech_square():
         canvas.SetPixel(0, y_lanetech, c_lt_green.red, c_lt_green.green, c_lt_green.blue)
@@ -1150,13 +1175,13 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
 
     # 3. Diagnostic states if no buses
     if has_error:
-        graphics.DrawText(canvas, f_sm, 10, 18, _scale_color(255, 40, 40, text_pct), "ERR")
+        g.DrawText(canvas, f_sm, 10, 18, _scale_color(255, 40, 40, text_pct, gfx=g), "ERR")
         return
     if not fetch_done:
-        graphics.DrawText(canvas, f_sm, 10, 18, _scale_color(110, 115, 130, text_pct), "LOAD")
+        g.DrawText(canvas, f_sm, 10, 18, _scale_color(110, 115, 130, text_pct, gfx=g), "LOAD")
         return
     if not corridor_list:
-        graphics.DrawText(canvas, f_sm, 10, 18, _scale_color(110, 115, 130, text_pct), "NONE")
+        g.DrawText(canvas, f_sm, 10, 18, _scale_color(110, 115, 130, text_pct, gfx=g), "NONE")
         return
 
     def _compute_y_dot(b):
@@ -1177,7 +1202,7 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
             min_gap=2,
         )
         for y_dot, (_, b) in zip(past_dot_ys, past_only):
-            c_dot, _, _, _ = _get_corridor_colors(b)
+            c_dot, _, _, _ = _get_corridor_colors(b, gfx=g)
             canvas.SetPixel(0, y_dot, c_dot.red, c_dot.green, c_dot.blue)
 
         labeled_candidates = [b for b in corridor_list if not b.get("past_origin")][:3]
@@ -1290,7 +1315,7 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
     # For 2-digit hours (leading '1' at x=7..8), bends span {2..5} (4 columns for up to 3 buses).
     label_mids = [yb - 3 for yb in label_baselines]
     n_buses = len(dot_ys)
-    leader_colors = [_get_corridor_colors(b)[3] for _, b in positioned]
+    leader_colors = [_get_corridor_colors(b, gfx=g)[3] for _, b in positioned]
     color_keys = [(c.red, c.green, c.blue) for c in leader_colors]
     per_bus_cands = [
         (2, 3, 4, 5) if len(eta_str) >= 5 else (2, 3, 4, 5, 6, 7, 8)
@@ -1361,7 +1386,7 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
         y_mid = label_mids[idx]
         x_bend = bend_xs[idx]
         eta_str, _ = row_strings[idx]
-        _, _, _, c_leader = _get_corridor_colors(b)
+        _, _, _, c_leader = _get_corridor_colors(b, gfx=g)
         if len(eta_str) >= 5:
             # 2-digit hour (10-12): leading '1' leftmost lit pixel at x=7 -> x_end = 6
             xb = min(5, x_bend)
@@ -1371,70 +1396,72 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
             xb = x_bend
             x_end = 10 if eta_str[0] == "1" else 9
 
-        graphics.DrawLine(canvas, 1, y_dot, xb, y_dot, c_leader)
+        g.DrawLine(canvas, 1, y_dot, xb, y_dot, c_leader)
         if y_mid != y_dot:
-            graphics.DrawLine(canvas, xb, y_dot, xb, y_mid, c_leader)
-        graphics.DrawLine(canvas, xb, y_mid, x_end, y_mid, c_leader)
+            g.DrawLine(canvas, xb, y_dot, xb, y_mid, c_leader)
+        g.DrawLine(canvas, xb, y_mid, x_end, y_mid, c_leader)
 
     # Re-assert Berteau midpoint & Lane Tech 2x2 square on top of dim leader lines
-    graphics.DrawLine(canvas, 0, y_berteau, 1, y_berteau, c_berteau)
+    g.DrawLine(canvas, 0, y_berteau, 1, y_berteau, c_berteau)
     _draw_lanetech_square()
 
     # Draw single-pixel bus markers on Western Ave (x=0) and fixed-column ETA / right-aligned countdown text
     for y_dot, (_, b), y_base, (eta_str, cd_str) in zip(dot_ys, positioned, label_baselines, row_strings):
-        c_dot, c_eta, c_cd, _ = _get_corridor_colors(b, text_pct=text_pct)
+        c_dot, c_eta, c_cd, _ = _get_corridor_colors(b, text_pct=text_pct, gfx=g)
         canvas.SetPixel(0, y_dot, c_dot.red, c_dot.green, c_dot.blue)
 
         # Lane Tech ETA: 1-digit hour at x=10 (colon locked at x=14); 2-digit hour starts at x=6 (lit at 7..8)
         eta_x = (ETA_X - 4) if len(eta_str) >= 5 else ETA_X
-        graphics.DrawText(canvas, f_sm, eta_x, y_base, c_eta, eta_str)
+        g.DrawText(canvas, f_sm, eta_x, y_base, c_eta, eta_str)
 
         # Berteau countdown right-aligned to x=31 (tabular 3px digit boxes, no ' tick, or <1 for DUE)
         if cd_str:
             if cd_str == "DUE":
                 # Tight 3px '<' at x=27..28 with 1px dark gap (x=29) before right-aligned '1' (lit x=30..31)
-                graphics.DrawText(canvas, f_sm, 27, y_base, c_cd, "<")
-                graphics.DrawText(canvas, f_sm, 29, y_base, c_cd, "1")
+                g.DrawText(canvas, f_sm, 27, y_base, c_cd, "<")
+                g.DrawText(canvas, f_sm, 29, y_base, c_cd, "1")
             else:
                 disp_cd = cd_str[:-1] if cd_str.endswith("m") else cd_str
                 w_cd = _measure_bdf_text(f_sm, disp_cd)
-                graphics.DrawText(canvas, f_sm, 32 - w_cd, y_base, c_cd, disp_cd)
+                g.DrawText(canvas, f_sm, 32 - w_cd, y_base, c_cd, disp_cd)
 
-def draw_classic_tracker(canvas, now, preds, has_error, fetch_done):
+def draw_classic_tracker(canvas, now, preds, has_error, fetch_done, gfx=None, f_lg=None):
     """Original large-font display with top 2 countdowns and 8-frame running stick figure."""
+    g = gfx if gfx is not None else graphics
+    f_main = f_lg if f_lg is not None else font
     # Draw current time at the top (baseline y=9)
     hh_str = now.strftime("%H")
     mm_str = now.strftime("%M")
-    c_time = graphics.Color(255, 180, 0) # Amber/Yellow
+    c_time = g.Color(255, 180, 0) # Amber/Yellow
     
     # Draw hours
-    w_hh = graphics.DrawText(canvas, font, 1, 9, c_time, hh_str)
+    w_hh = g.DrawText(canvas, f_main, 1, 9, c_time, hh_str)
     
     # Blinking colon: switch color to black every other second
-    c_colon = c_time if now.second % 2 == 0 else graphics.Color(0, 0, 0)
+    c_colon = c_time if now.second % 2 == 0 else g.Color(0, 0, 0)
     
     # Shift the colon 1 pixel to the left so it sits closer to the hours
     colon_x = 1 + w_hh - 1
-    w_col = graphics.DrawText(canvas, font, colon_x, 8, c_colon, ":")
+    w_col = g.DrawText(canvas, f_main, colon_x, 8, c_colon, ":")
     
     # Shift the minutes 1 pixel to the left so they sit closer to the colon
     min_x = colon_x + w_col - 1
-    graphics.DrawText(canvas, font, min_x, 9, c_time, mm_str)
+    g.DrawText(canvas, f_main, min_x, 9, c_time, mm_str)
     
     # Draw predictions below the time (baseline y=19, y=29)
     if has_error:
-        c_err = graphics.Color(255, 0, 0)
-        graphics.DrawText(canvas, font, 1, 19, c_err, "ERR")
+        c_err = g.Color(255, 0, 0)
+        g.DrawText(canvas, f_main, 1, 19, c_err, "ERR")
     elif not fetch_done:
-        c_load = graphics.Color(100, 100, 100)
-        graphics.DrawText(canvas, font, 1, 19, c_load, "LOAD")
+        c_load = g.Color(100, 100, 100)
+        g.DrawText(canvas, f_main, 1, 19, c_load, "LOAD")
     elif not preds:
-        c_none = graphics.Color(100, 100, 100)
-        graphics.DrawText(canvas, font, 1, 19, c_none, "NONE")
+        c_none = g.Color(100, 100, 100)
+        g.DrawText(canvas, f_main, 1, 19, c_none, "NONE")
     else:
         # First prediction
-        c1_bright, c1_dim_leg, c1_dim_arm = get_pred_color(preds[0])
-        graphics.DrawText(canvas, font, 1, 19, c1_bright, preds[0])
+        c1_bright, c1_dim_leg, c1_dim_arm = get_pred_color(preds[0], gfx=g)
+        g.DrawText(canvas, f_main, 1, 19, c1_bright, preds[0])
         
         # Stick figure logic for first prediction
         val = 99
@@ -1458,12 +1485,12 @@ def draw_classic_tracker(canvas, now, preds, has_error, fetch_done):
             tick = int(time.time() * 20)
             frame_idx = (tick // delay) % 8
             
-            draw_stick_figure_large(canvas, 27, 29, frame_idx, c1_bright, c1_dim_leg, c1_dim_arm)
+            draw_stick_figure_large(canvas, 27, 29, frame_idx, c1_bright, c1_dim_leg, c1_dim_arm, gfx=g)
 
         # Second prediction (if exists)
         if len(preds) > 1:
-            c2_bright, _, _ = get_pred_color(preds[1])
-            graphics.DrawText(canvas, font, 1, 29, c2_bright, preds[1])
+            c2_bright, _, _ = get_pred_color(preds[1], gfx=g)
+            g.DrawText(canvas, f_main, 1, 29, c2_bright, preds[1])
 
 def _get_demo_now(hm):
     """Return a datetime pinned to morning commute (hour, minute) with live ticking seconds."""
@@ -1518,6 +1545,86 @@ def draw_tracker(canvas):
         )
     else:
         draw_classic_tracker(canvas, display_now, preds, has_error, fetch_done)
+
+_mirror_lock = threading.Lock()
+_mirror_ctx = None  # Lazy (FrameCanvas, graphics, font_lg, font_sm) for Web UI live preview
+
+def _get_mirror_ctx():
+    global _mirror_ctx
+    if _mirror_ctx is not None:
+        return _mirror_ctx
+    from led_emulator import FrameCanvas as _MirrorCanvas, graphics as _mirror_gfx
+    f_lg = _mirror_gfx.Font()
+    f_lg.LoadFont(_resolve_font_path())
+    f_sm = _mirror_gfx.Font()
+    f_sm.LoadFont(_resolve_small_font_path())
+    _mirror_ctx = (_MirrorCanvas(32, 32), _mirror_gfx, f_lg, f_sm)
+    return _mirror_ctx
+
+def _render_web_frame():
+    """Render current 32x32 LED matrix frame on demand into base64 RGB for the Web UI."""
+    now = datetime.now()
+    with state_lock:
+        active = is_active_hours(now_dt=now)
+        bright = int(panel_brightness)
+        preds = list(predictions)
+        now_ts = now.timestamp()
+        gps_on = use_gps
+        corridor_list = []
+        if active:
+            for b in corridor_buses:
+                snap = dict(b)
+                if demo_mode is None:
+                    uid = snap.get("uid")
+                    cached = bus_cache.get(uid)
+                    prev_y = cached.get("max_y") if cached is not None else snap.get("max_y")
+                    snap["max_y"] = _clamp_monotonic_corridor_y(
+                        snap, _compute_corridor_raw_y(snap, now_ts, use_gps_pos=gps_on), prev_y
+                    )
+                corridor_list.append(snap)
+        has_error = fetch_error
+        fetch_done = first_fetch_done
+        mode = display_mode
+        past_eta = show_past_eta
+        txt_pct = text_brightness
+        sim_hm = demo_clock_hm if demo_mode is not None else None
+
+    with _mirror_lock:
+        m_canvas, m_gfx, m_lg, m_sm = _get_mirror_ctx()
+        m_canvas.Clear()
+        if active:
+            display_now = _get_demo_now(sim_hm) if sim_hm is not None else now
+            if mode == "corridor":
+                draw_corridor_tracker(
+                    m_canvas,
+                    display_now,
+                    corridor_list,
+                    has_error,
+                    fetch_done,
+                    include_past_eta=past_eta,
+                    text_pct=txt_pct,
+                    use_gps_pos=gps_on,
+                    gfx=m_gfx,
+                    f_sm_arg=m_sm,
+                )
+            else:
+                draw_classic_tracker(m_canvas, display_now, preds, has_error, fetch_done, gfx=m_gfx, f_lg=m_lg)
+
+        raw = bytearray(32 * 32 * 3)
+        idx = 0
+        for r, g, b in m_canvas._pixels:
+            raw[idx] = r
+            raw[idx + 1] = g
+            raw[idx + 2] = b
+            idx += 3
+
+    return {
+        "w": 32,
+        "h": 32,
+        "brightness": bright,
+        "active_hours": active,
+        "rgb_b64": base64.b64encode(bytes(raw)).decode("ascii"),
+    }
 
 # Presets define (spec_list, label, (demo_hour, demo_minute)) so morning single-digit hours
 # can be previewed at any time of day.
