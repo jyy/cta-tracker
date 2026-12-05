@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+from collections import deque
 import time
 import json
 import sys
@@ -77,6 +78,10 @@ corridor_buses = []
 latest_trip_predictions = []
 fetch_error = False
 first_fetch_done = False
+consecutive_fetch_errors = 0
+last_poll_summary = ""
+log_lock = threading.Lock()
+recent_logs = deque(maxlen=60)
 last_wakeup_time = 0
 force_sleep = False
 wakeup_event = threading.Event()
@@ -233,9 +238,12 @@ def _compute_corridor_raw_y(bus_entry, now_ts, use_gps_pos=None):
             frac = (CORRIDOR_BERTEAU_LAT - lat) / (CORRIDOR_BERTEAU_LAT - CORRIDOR_LANETECH_LAT)
             frac = max(0.0, min(1.0, frac))
             return (CORRIDOR_Y_BERTEAU + 1) + frac * (CORRIDOR_Y_LANETECH - 1 - (CORRIDOR_Y_BERTEAU + 1))
-        frac = (CORRIDOR_TOP_LAT - lat) / (CORRIDOR_TOP_LAT - CORRIDOR_BERTEAU_LAT)
-        frac = max(0.0, min(1.0, frac))
-        return CORRIDOR_Y_TOP + frac * (CORRIDOR_Y_BERTEAU - CORRIDOR_Y_TOP)
+        # Guard: if CTA says bus is >2m away from Berteau but GPS reads >1 block south of Berteau,
+        # it is not yet on the southbound approach (e.g. turning around); fall back to ETA.
+        if not (lat < (CORRIDOR_BERTEAU_LAT - 0.0012) and bus_entry.get("sort_val", 0) > 2):
+            frac = (CORRIDOR_TOP_LAT - lat) / (CORRIDOR_TOP_LAT - CORRIDOR_BERTEAU_LAT)
+            frac = max(0.0, min(1.0, frac))
+            return CORRIDOR_Y_TOP + frac * (CORRIDOR_Y_BERTEAU - CORRIDOR_Y_TOP)
 
     if bus_entry.get("past_origin"):
         dest_ep = bus_entry.get("dest_epoch")
@@ -259,13 +267,28 @@ def _clamp_monotonic_corridor_y(bus_entry, raw_y, prev_max_y):
 
 def _reset_state_locked():
     """Clears cached and displayed prediction state. Must be called with state_lock held."""
-    global predictions, corridor_buses, latest_trip_predictions, fetch_error, first_fetch_done, bus_cache
+    global predictions, corridor_buses, latest_trip_predictions, fetch_error, first_fetch_done, consecutive_fetch_errors, last_poll_summary, bus_cache
     predictions = []
     corridor_buses = []
     latest_trip_predictions = []
     fetch_error = False
     first_fetch_done = False
+    consecutive_fetch_errors = 0
+    last_poll_summary = ""
     bus_cache = {}
+
+def log_event(level, msg):
+    """Record a timestamped event to both stdout/journalctl and the Web UI ring buffer."""
+    ts = datetime.now().strftime("%H:%M:%S")
+    lvl = str(level).upper()
+    entry = {"ts": ts, "level": lvl, "msg": str(msg)}
+    with log_lock:
+        recent_logs.append(entry)
+    print(f"[{ts}] [{lvl}] {msg}", flush=True)
+
+def get_recent_logs():
+    with log_lock:
+        return list(recent_logs)
 
 def is_active_hours(now_dt=None, now_ts=None):
     """Returns True if within scheduled hours or if manually woken up recently."""
@@ -335,6 +358,7 @@ def _update_predictions_locked(parsed_buses, now_ts=None):
             lat = item.lat
             lon = item.lon
             gps_ts = item.gps_timestamp
+            trip_id = item.trip_id
             rich_preds.append(item)
         else:
             uid, formatted_time, sort_val = item
@@ -344,16 +368,18 @@ def _update_predictions_locked(parsed_buses, now_ts=None):
             lat = None
             lon = None
             gps_ts = None
+            trip_id = ""
 
         prev_entry = bus_cache.get(uid)
         prev_max_y = prev_entry.get("max_y") if prev_entry is not None else None
-        # Carry forward last known GPS fix if a poll temporarily missed VehiclePositions
-        if lat is None and prev_entry is not None and use_gps:
+        # Carry forward last known GPS fix only if still on the same trip
+        if lat is None and prev_entry is not None and use_gps and prev_entry.get("trip_id") == trip_id:
             lat = prev_entry.get("lat")
             lon = prev_entry.get("lon")
             gps_ts = prev_entry.get("gps_ts")
         entry = {
             "uid": uid,
+            "trip_id": trip_id,
             "text": formatted_time,
             "sort_val": sort_val,
             "past_origin": past_origin,
@@ -404,7 +430,7 @@ def _update_predictions_locked(parsed_buses, now_ts=None):
     first_fetch_done = True
 
 def fetch_cta_data():
-    global fetch_error, first_fetch_done
+    global fetch_error, first_fetch_done, consecutive_fetch_errors, last_poll_summary
     while True:
         with state_lock:
             in_demo = demo_mode is not None
@@ -428,12 +454,14 @@ def fetch_cta_data():
         wakeup_event.clear()
 
         try:
+            t_req = time.time()
             parsed_buses = provider.fetch_predictions(
                 ROUTE,
                 STOP_ID,
                 dest_stop_id=DEST_STOP_ID or None,
                 include_gps=want_gps,
             )
+            dt_ms = int((time.time() - t_req) * 1000)
 
             with state_lock:
                 if demo_mode is not None or active_provider is not provider:
@@ -441,17 +469,42 @@ def fetch_cta_data():
                 if not is_active_hours():
                     _reset_state_locked()
                     continue
+                was_err = consecutive_fetch_errors > 0 or fetch_error
+                consecutive_fetch_errors = 0
                 _update_predictions_locked(parsed_buses)
+                parts = []
+                gps_n = 0
+                for b in corridor_buses:
+                    if b.get("lat") is not None:
+                        gps_n += 1
+                    tag = "past" if b.get("past_origin") else (b.get("text") or "?")
+                    parts.append(f"{b.get('uid', '?')}:{tag}")
+                summary = f"{provider.name.upper()} ({len(corridor_buses)} buses" + (f", {gps_n} GPS" if want_gps else "") + "): " + (", ".join(parts) if parts else "none")
+                should_log = was_err or summary != last_poll_summary
+                last_poll_summary = summary
+            if should_log:
+                prefix = "Recovered — " if was_err else ""
+                log_event("INFO", f"{prefix}{summary} [{dt_ms}ms]")
         except Exception as e:
-            print(f"Error fetching CTA data ({provider.name}): {e}")
+            err_msg = f"{provider.name.upper()} fetch failed ({type(e).__name__}): {e}"
             with state_lock:
                 if demo_mode is not None or active_provider is not provider:
                     continue
                 if not is_active_hours():
                     _reset_state_locked()
                     continue
-                fetch_error = True
-                first_fetch_done = True
+                consecutive_fetch_errors += 1
+                is_auth = "API key rejected" in str(e)
+                # Keep displaying cached predictions through 1-2 transient blips before flashing ERR
+                if is_auth or (not first_fetch_done) or consecutive_fetch_errors >= 3:
+                    fetch_error = True
+                    first_fetch_done = True
+                    lvl = "ERR"
+                else:
+                    lvl = "WARN"
+                err_count = consecutive_fetch_errors
+            suffix = "" if lvl == "ERR" else f" (transient #{err_count}/3, holding cache)"
+            log_event(lvl, f"{err_msg}{suffix}")
 
         wakeup_event.wait(15) # Poll every 15 seconds
 
@@ -496,10 +549,13 @@ def _build_state_payload_locked():
             "has_gps": b.get("lat") is not None,
         })
 
+    wakeup_rem = max(0, int(round(600 - (time.time() - last_wakeup_time)))) if last_wakeup_time > 0 else 0
+
     return {
         "uptime_seconds": round(time.time() - start_time, 1),
         "active_hours": active,
         "force_sleep": force_sleep,
+        "wakeup_remaining_seconds": wakeup_rem,
         "route": ROUTE or "49",
         "stop_id": STOP_ID or "8189",
         "dest_stop_id": DEST_STOP_ID or "8195",
@@ -521,6 +577,7 @@ def _build_state_payload_locked():
         "config_path": get_config_path(),
         "config_exists": config_file_exists,
         "saved_config": dict(saved_config),
+        "logs": get_recent_logs(),
     }
 
 def _apply_settings_locked(data):
@@ -546,6 +603,7 @@ def _apply_settings_locked(data):
                 cb.pop("max_y", None)
             if demo_mode is None:
                 wakeup_event.set()
+            log_event("INFO", f"Bus position mode set to {'GPS' if use_gps else 'ETA'}")
     if data.get("provider") in ("gtfs", "bustime"):
         req_prov = data["provider"]
         if req_prov not in _available_providers():
@@ -555,7 +613,7 @@ def _apply_settings_locked(data):
             if demo_mode is None:
                 _reset_state_locked()
                 wakeup_event.set()
-            print(f"Switched CTA API provider to: {active_provider.name.upper()}")
+            log_event("INFO", f"Switched CTA API provider to {active_provider.name.upper()}")
 
     if demo_mode:
         return demo_label or "Demo"
@@ -734,6 +792,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
             self.send_header("Content-type", "text/plain")
             self.end_headers()
             self.wfile.write(b"Woke up for 10 minutes")
+            log_event("INFO", "Woke up for 10 minutes via /wakeup")
             return
 
         if path == "/status":
@@ -804,11 +863,23 @@ class WakeupHandler(BaseHTTPRequestHandler):
             try:
                 with state_lock:
                     cfg_to_save = _current_persisted_dict_locked()
-                    save_user_config(cfg_to_save)
+                    saved_path, _ = save_user_config(cfg_to_save)
                     payload = _build_state_payload_locked()
+                log_event("INFO", f"Saved config to {saved_path}")
+                with state_lock:
+                    payload["logs"] = get_recent_logs()
                 self._send_json(200, payload)
             except Exception as e:
+                log_event("ERR", f"Config save failed: {e}")
                 self._send_json(500, {"error": f"Could not save config: {e}"})
+            return
+
+        if path == "/api/clear_logs":
+            with log_lock:
+                recent_logs.clear()
+            with state_lock:
+                payload = _build_state_payload_locked()
+            self._send_json(200, payload)
             return
 
         if path == "/api/reload_config":
@@ -1103,11 +1174,59 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
     if not labeled_candidates:
         return
 
-    # 4b. Position labeled buses North -> South (top -> bottom) so leader lines never cross.
-    # Any bus north of top (raw_y == y_top) stays pinned at the top (y=0) instead of
-    # being pushed south into the corridor segment.
-    positioned = [(_compute_y_dot(b), b) for b in labeled_candidates]
-    positioned.sort(key=lambda item: (item[0], -(item[1].get("sort_val", 0))))
+    # 4b. Order labeled buses strictly North -> South by decreasing ETA (latest on top, soonest on bottom).
+    # When GPS is enabled and some buses have missing GPS info, anchor GPS-positioned buses to their
+    # true location and bound ETA-fallback buses against neighboring GPS buses so lines never cross.
+    def _eta_decreasing_key(b):
+        past = 1 if b.get("past_origin") else 0
+        dest_ep = b.get("dest_epoch")
+        orig_ep = b.get("origin_epoch")
+        if dest_ep is not None:
+            eta_val = dest_ep
+        elif orig_ep is not None:
+            eta_val = orig_ep + 270
+        else:
+            eta_val = now_ts + b.get("sort_val", 99) * 60 + 270
+        return (past, -eta_val, -(b.get("sort_val", 0)))
+
+    ordered_buses = sorted(labeled_candidates, key=_eta_decreasing_key)
+    has_gps_flags = [bool(use_gps_pos and b.get("lat") is not None) for b in ordered_buses]
+    raw_dots = [_compute_y_dot(b) for b in ordered_buses]
+
+    # Step 1: Ensure GPS-bearing buses themselves never invert along decreasing ETA order
+    gps_indices = [i for i, has_g in enumerate(has_gps_flags) if has_g]
+    for k in range(len(gps_indices) - 2, -1, -1):
+        i_prev, i_next = gps_indices[k], gps_indices[k + 1]
+        if raw_dots[i_prev] > raw_dots[i_next]:
+            raw_dots[i_prev] = raw_dots[i_next]
+
+    # Step 2: Clamp missing-GPS (ETA-fallback) buses to stay cleanly between neighboring GPS buses
+    if gps_indices:
+        for i, b in enumerate(ordered_buses):
+            if has_gps_flags[i]:
+                continue
+            seg_min = (y_berteau + 1) if b.get("past_origin") else y_top
+            seg_max = (y_lanetech - 1) if b.get("past_origin") else y_berteau
+            left_gps = max((g for g in gps_indices if g < i), default=None)
+            right_gps = min((g for g in gps_indices if g > i), default=None)
+            lo = min(seg_max, raw_dots[left_gps] + 2) if left_gps is not None else seg_min
+            hi = max(seg_min, raw_dots[right_gps] - 2) if right_gps is not None else seg_max
+            lo = max(seg_min, lo)
+            hi = min(seg_max, hi)
+            if lo <= hi:
+                raw_dots[i] = max(lo, min(hi, raw_dots[i]))
+            else:
+                # Neighboring GPS buses are already tight; place at midpoint without crossing
+                l_y = raw_dots[left_gps] if left_gps is not None else seg_min
+                r_y = raw_dots[right_gps] if right_gps is not None else seg_max
+                raw_dots[i] = max(seg_min, min(seg_max, int(round((l_y + r_y) / 2.0))))
+
+    # Step 3: Final strict monotonicity guarantee along decreasing ETA order
+    for i in range(len(raw_dots) - 2, -1, -1):
+        if raw_dots[i] > raw_dots[i + 1]:
+            raw_dots[i] = raw_dots[i + 1]
+
+    positioned = list(zip(raw_dots, ordered_buses))
 
     dot_max_y = (y_lanetech - 1) if include_past_eta else y_berteau
     pinned_top = [item for item in positioned if item[0] <= y_top]
@@ -1843,14 +1962,19 @@ def main():
         return
 
     http_port = int(os.environ.get("HTTP_PORT", 8080))
+    prov_tag = active_provider.name.upper() if active_provider else "NONE"
+    log_event(
+        "INFO",
+        f"Started ({'emulator' if EMULATOR_MODE else 'hardware'}, view={display_mode}, "
+        f"pos={'GPS' if use_gps else 'ETA'}, provider={prov_tag}, bright={panel_brightness}%/{text_brightness}%)",
+    )
     if EMULATOR_MODE:
-        prov_tag = active_provider.name.upper() if active_provider else "NONE"
         mode_desc = "Demo mode" if demo_mode else f"CTA Stop {STOP_ID} (Route {ROUTE}, API: {prov_tag})"
         print(f"LED Matrix Emulator active ({width}x{height}, view={display_mode}, brightness={panel_brightness}%, text={text_brightness}%) — {mode_desc}.")
         print(f"Web Control UI: http://localhost:{http_port}/  (config: {get_config_path()})")
-        print("Window controls: [V] View | [B] Past-Berteau ETA | [-/+] Brightness | [1-5] Presets | [6] Diag | [A] Auto | [L] Live | [P] API | [S] Sleep | [Q/Esc] Quit")
+        print("Window controls: [V] View | [B] Past-Berteau ETA | [G] GPS | [-/+] Brightness | [1-5] Presets | [6] Diag | [A] Auto | [L] Live | [P] API | [S] Sleep | [Q/Esc] Quit")
     else:
-        print(f"Matrix active ({width}x{height}, view={display_mode}, brightness={panel_brightness}%, text={text_brightness}%). Tracking CTA Stop {STOP_ID} via {active_provider.name.upper()} API.")
+        print(f"Matrix active ({width}x{height}, view={display_mode}, brightness={panel_brightness}%, text={text_brightness}%). Tracking CTA Stop {STOP_ID} via {prov_tag} API.")
         print(f"Web Control UI: http://0.0.0.0:{http_port}/  (config: {get_config_path()})")
 
     try:

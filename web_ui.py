@@ -5,7 +5,7 @@ so brightness, display options, demo presets, and config persistence can be
 controlled live from any phone or computer on the local network.
 """
 
-WEB_UI_HTML = """<!DOCTYPE html>
+WEB_UI_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -265,6 +265,33 @@ WEB_UI_HTML = """<!DOCTYPE html>
   }
   .bus-cd { font-weight: 700; }
   .empty-note { color: var(--muted); font-size: 0.84rem; text-align: center; padding: 6px 0; }
+  .log-box {
+    background: #090c11;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px 10px;
+    max-height: 190px;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.72rem;
+    line-height: 1.45;
+  }
+  .log-line { word-break: break-word; padding: 1px 0; }
+  .log-ts { color: var(--muted); margin-right: 6px; }
+  .log-INFO { color: #b8c7dc; }
+  .log-WARN { color: var(--amber); }
+  .log-ERR { color: var(--red); font-weight: 600; }
+  .mini-btn {
+    background: var(--surface-2);
+    color: var(--muted);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .mini-btn:hover { color: var(--text); border-color: var(--accent); }
 
   .save-bar {
     position: fixed;
@@ -329,8 +356,20 @@ WEB_UI_HTML = """<!DOCTYPE html>
 
   <section class="card">
     <div class="card-title">
+      <span>Current Board</span>
+      <span style="display:flex;align-items:center;gap:8px;">
+        <span id="providerTag" style="color:var(--muted);">—</span>
+        <span id="clockTag" style="color:var(--amber);font-variant-numeric:tabular-nums;">--:--</span>
+      </span>
+    </div>
+    <div class="bus-list" id="busList">
+      <div class="empty-note">Loading board state…</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-title">
       <span>Brightness &amp; Bloom Control</span>
-      <span id="clockTag" style="color:var(--amber);font-variant-numeric:tabular-nums;">--:--</span>
     </div>
 
     <div class="slider-group">
@@ -418,10 +457,10 @@ WEB_UI_HTML = """<!DOCTYPE html>
     <div class="control-row">
       <div>
         <div class="control-label">Matrix Power</div>
-        <div class="control-sub">Wake for 10m outside commute hours</div>
+        <div class="control-sub" id="wakeupSub">Triggers /wakeup (10m live display)</div>
       </div>
       <div class="seg" role="group" aria-label="Matrix power">
-        <button type="button" id="btnWake">Wake</button>
+        <button type="button" id="btnWake">Wakeup (10m)</button>
         <button type="button" id="btnSleep">Sleep</button>
       </div>
     </div>
@@ -448,11 +487,11 @@ WEB_UI_HTML = """<!DOCTYPE html>
 
   <section class="card">
     <div class="card-title">
-      <span>Current Board</span>
-      <span id="providerTag" style="color:var(--muted);">—</span>
+      <span>Recent Logs</span>
+      <button type="button" class="mini-btn" id="btnClearLogs">Clear</button>
     </div>
-    <div class="bus-list" id="busList">
-      <div class="empty-note">Loading board state…</div>
+    <div class="log-box" id="logBox">
+      <div class="empty-note">No log entries yet</div>
     </div>
   </section>
 </div>
@@ -574,6 +613,15 @@ function applyState(s) {
 
   $("btnWake").classList.toggle("active", Boolean(s.active_hours));
   $("btnSleep").classList.toggle("active", !s.active_hours);
+  if (s.active_hours && s.wakeup_remaining_seconds > 0) {
+    const mins = Math.floor(s.wakeup_remaining_seconds / 60);
+    const secs = String(s.wakeup_remaining_seconds % 60).padStart(2, "0");
+    $("wakeupSub").textContent = `Awake via /wakeup • ${mins}m ${secs}s left`;
+  } else if (s.active_hours) {
+    $("wakeupSub").textContent = "Awake (scheduled commute hours or demo)";
+  } else {
+    $("wakeupSub").textContent = "Triggers /wakeup (10m live display)";
+  }
 
   $("modeLive").classList.toggle("active", !s.demo_mode && Boolean(s.active_hours));
   $("modeAuto").classList.toggle("active", s.demo_mode === "auto");
@@ -623,6 +671,19 @@ function applyState(s) {
     saveStatus.className = "save-status dirty";
   }
   $("btnRevert").disabled = !s.config_exists;
+
+  const logBox = $("logBox");
+  const logs = s.logs || [];
+  if (logs.length === 0) {
+    logBox.innerHTML = `<div class="empty-note">No log entries yet</div>`;
+  } else {
+    const esc = (str) => String(str).replace(/[&<>"]/g, (ch) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[ch]));
+    const wasBottom = (logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight) < 24;
+    logBox.innerHTML = logs.map((e) =>
+      `<div class="log-line log-${esc(e.level)}"><span class="log-ts">${esc(e.ts)}</span>[${esc(e.level)}] ${esc(e.msg)}</div>`
+    ).join("");
+    if (wasBottom) logBox.scrollTop = logBox.scrollHeight;
+  }
 }
 
 $("brightSlider").addEventListener("pointerdown", () => { draggingSlider = true; });
@@ -666,7 +727,16 @@ document.querySelectorAll("[data-prov]").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { provider: el.dataset.prov }));
 });
 
-$("btnWake").addEventListener("click", () => postJson("/api/action", { action: "wake" }));
+$("btnWake").addEventListener("click", async () => {
+  try {
+    const res = await fetch("/wakeup");
+    const msg = (await res.text()).trim();
+    if (msg) $("wakeupSub").textContent = msg;
+    await pollState();
+  } catch (e) {
+    console.error(e);
+  }
+});
 $("btnSleep").addEventListener("click", () => postJson("/api/action", { action: "sleep" }));
 $("modeLive").addEventListener("click", () => postJson("/api/action", { action: "live" }));
 $("modeAuto").addEventListener("click", () => postJson("/api/action", { action: "auto" }));
@@ -694,6 +764,7 @@ $("btnSave").addEventListener("click", async () => {
 });
 
 $("btnRevert").addEventListener("click", () => postJson("/api/reload_config", {}));
+$("btnClearLogs").addEventListener("click", () => postJson("/api/clear_logs", {}));
 
 async function pollState() {
   try {

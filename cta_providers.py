@@ -301,11 +301,18 @@ def parse_gtfs_trip_updates(
 def parse_gtfs_vehicle_positions(
     pb_bytes: bytes,
     route: str,
-) -> tuple[dict[str, tuple[float, float, int | None]], dict[str, tuple[float, float, int | None]]]:
-    """Parse GTFS-Realtime ``VehiclePositions.pb`` into ``(by_vehicle_id, by_trip_id)`` GPS maps."""
+) -> tuple[
+    dict[str, tuple[float, float, int | None, str, float | None]],
+    dict[str, tuple[float, float, int | None, str, float | None]],
+]:
+    """Parse GTFS-Realtime ``VehiclePositions.pb`` into ``(by_vehicle_id, by_trip_id)`` GPS maps.
+
+    Each entry is ``(lat, lon, timestamp, vp_trip_id, bearing)`` so callers can verify
+    a vehicle is actually running the predicted trip rather than an opposite-direction run.
+    """
     target_route = str(route).strip()
-    by_vid: dict[str, tuple[float, float, int | None]] = {}
-    by_trip: dict[str, tuple[float, float, int | None]] = {}
+    by_vid: dict[str, tuple[float, float, int | None, str, float | None]] = {}
+    by_trip: dict[str, tuple[float, float, int | None, str, float | None]] = {}
 
     for fn, wt, val in _iter_pb_fields(pb_bytes):
         if fn != 2 or wt != 2:
@@ -318,6 +325,7 @@ def parse_gtfs_vehicle_positions(
             vehicle_id = ""
             lat = None
             lon = None
+            bearing = None
             v_ts = None
 
             for vfn, vwt, vval in _iter_pb_fields(pb_bytes, *eval_):
@@ -337,6 +345,8 @@ def parse_gtfs_vehicle_positions(
                             lat = struct.unpack_from("<f", pb_bytes, pval[0])[0]
                         elif pfn == 2 and pwt == 5:
                             lon = struct.unpack_from("<f", pb_bytes, pval[0])[0]
+                        elif pfn == 3 and pwt == 5:
+                            bearing = float(struct.unpack_from("<f", pb_bytes, pval[0])[0])
                 elif vfn == 5 and vwt == 0:  # timestamp
                     v_ts = vval
 
@@ -344,7 +354,7 @@ def parse_gtfs_vehicle_positions(
                 continue
             if lat is None or lon is None:
                 continue
-            entry = (float(lat), float(lon), v_ts)
+            entry = (float(lat), float(lon), v_ts, trip_id, bearing)
             if vehicle_id:
                 by_vid[vehicle_id] = entry
             if trip_id:
@@ -353,15 +363,15 @@ def parse_gtfs_vehicle_positions(
     return by_vid, by_trip
 
 
-def parse_bustime_vehicles(data: dict) -> dict[str, tuple[float, float, int | None]]:
-    """Parse CTA BusTime v2 ``getvehicles`` JSON into ``{vid: (lat, lon, None)}``."""
+def parse_bustime_vehicles(data: dict) -> dict[str, tuple[float, float, int | None, str, float | None]]:
+    """Parse CTA BusTime v2 ``getvehicles`` JSON into ``{vid: (lat, lon, None, tatripid, hdg)}``."""
     resp = data.get("bustime-response") if isinstance(data, dict) else None
     if not isinstance(resp, dict):
         return {}
     raw_vehs = resp.get("vehicle", [])
     if isinstance(raw_vehs, dict):
         raw_vehs = [raw_vehs]
-    by_vid: dict[str, tuple[float, float, int | None]] = {}
+    by_vid: dict[str, tuple[float, float, int | None, str, float | None]] = {}
     for v in raw_vehs:
         if not isinstance(v, dict):
             continue
@@ -373,27 +383,63 @@ def parse_bustime_vehicles(data: dict) -> dict[str, tuple[float, float, int | No
             lon = float(v["lon"])
         except (KeyError, TypeError, ValueError):
             continue
-        by_vid[vid] = (lat, lon, None)
+        tatripid = str(v.get("tatripid") or "").strip()
+        try:
+            hdg = float(v["hdg"]) if v.get("hdg") not in (None, "") else None
+        except (TypeError, ValueError):
+            hdg = None
+        by_vid[vid] = (lat, lon, None, tatripid, hdg)
     return by_vid
+
+
+def _trip_ids_match(pred_trip_id: str, veh_trip_id: str) -> bool:
+    """Return True if a TripUpdate trip_id matches a VehiclePosition trip_id.
+
+    CTA GTFS-Realtime prefixes VehiclePosition trip_ids with a 6-digit block/schedule
+    prefix (e.g. TripUpdate ``9368070`` vs VehiclePosition ``6820009368070``).
+    """
+    a = (pred_trip_id or "").strip()
+    b = (veh_trip_id or "").strip()
+    if not a or not b:
+        return True
+    if a == b:
+        return True
+    if len(a) >= 5 and b.endswith(a):
+        return True
+    if len(b) >= 5 and a.endswith(b):
+        return True
+    return False
 
 
 def _attach_gps(
     preds: list[BusPrediction],
-    by_vid: dict[str, tuple[float, float, int | None]],
-    by_trip: dict[str, tuple[float, float, int | None]] | None = None,
+    by_vid: dict[str, tuple[float, float, int | None, str, float | None]],
+    by_trip: dict[str, tuple[float, float, int | None, str, float | None]] | None = None,
 ) -> None:
-    """Attach matching GPS coordinates onto ``BusPrediction`` entries in place."""
+    """Attach GPS coordinates onto ``BusPrediction`` entries only when the vehicle is on that trip."""
     by_trip = by_trip or {}
     for pred in preds:
         pos = None
         if pred.vehicle_id and pred.vehicle_id in by_vid:
-            pos = by_vid[pred.vehicle_id]
+            cand = by_vid[pred.vehicle_id]
+            if _trip_ids_match(pred.trip_id, cand[3]):
+                pos = cand
         elif pred.uid and pred.uid in by_vid:
-            pos = by_vid[pred.uid]
-        elif pred.trip_id and pred.trip_id in by_trip:
-            pos = by_trip[pred.trip_id]
+            cand = by_vid[pred.uid]
+            if _trip_ids_match(pred.trip_id, cand[3]):
+                pos = cand
+
+        if pos is None and pred.trip_id:
+            if pred.trip_id in by_trip:
+                pos = by_trip[pred.trip_id]
+            elif len(pred.trip_id) >= 5:
+                for vp_tid, cand in by_trip.items():
+                    if vp_tid.endswith(pred.trip_id):
+                        pos = cand
+                        break
+
         if pos is not None:
-            pred.lat, pred.lon, pred.gps_timestamp = pos
+            pred.lat, pred.lon, pred.gps_timestamp = pos[0], pos[1], pos[2]
 
 
 # --- Legacy CTA BusTime v2 JSON Parser ---
@@ -554,7 +600,7 @@ class GtfsRealtimeProvider:
         self.vehicles_url = vehicles_url
         self._cache: dict[str, tuple[str | None, str | None, bytes | None]] = {}
 
-    def _fetch_pb_bytes(self, url_base: str, timeout: int = 12) -> bytes:
+    def _fetch_pb_bytes(self, url_base: str, timeout: int = 12, retries: int = 1) -> bytes:
         sep = "&" if "?" in url_base else "?"
         url = f"{url_base}{sep}key={urllib.parse.quote(self.api_key)}"
         last_mod, etag, cached_pb = self._cache.get(url_base, (None, None, None))
@@ -567,22 +613,37 @@ class GtfsRealtimeProvider:
         if etag and cached_pb is not None:
             headers["If-None-Match"] = etag
 
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
-                enc = (resp.headers.get("Content-Encoding") or "").lower()
-                pb_bytes = gzip.decompress(raw) if enc == "gzip" else raw
-                new_lm = resp.headers.get("Last-Modified") or last_mod
-                new_et = resp.headers.get("ETag") or etag
-                self._cache[url_base] = (new_lm, new_et, pb_bytes)
-                return pb_bytes
-        except urllib.error.HTTPError as e:
-            if e.code == 304 and cached_pb is not None:
-                return cached_pb
-            if e.code in (401, 403):
-                raise RuntimeError(f"CTA GTFS API key rejected (HTTP {e.code})") from e
-            raise
+        last_err: Exception | None = None
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    raw = resp.read()
+                    enc = (resp.headers.get("Content-Encoding") or "").lower()
+                    pb_bytes = gzip.decompress(raw) if enc == "gzip" else raw
+                    if not pb_bytes:
+                        raise ValueError("Empty GTFS-Realtime response body")
+                    new_lm = resp.headers.get("Last-Modified") or last_mod
+                    new_et = resp.headers.get("ETag") or etag
+                    self._cache[url_base] = (new_lm, new_et, pb_bytes)
+                    return pb_bytes
+            except urllib.error.HTTPError as e:
+                if e.code == 304 and cached_pb is not None:
+                    return cached_pb
+                if e.code in (401, 403):
+                    raise RuntimeError(f"CTA GTFS API key rejected (HTTP {e.code})") from e
+                last_err = e
+                if attempt < retries and (e.code >= 500 or e.code == 429):
+                    time.sleep(1.0)
+                    continue
+                raise
+            except Exception as e:
+                last_err = e
+                if attempt < retries:
+                    time.sleep(1.0)
+                    continue
+                raise
+        raise last_err if last_err is not None else RuntimeError("GTFS fetch failed")
 
     def fetch_predictions(
         self,
