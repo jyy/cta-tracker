@@ -231,6 +231,9 @@ def _compute_corridor_raw_y(bus_entry, now_ts, use_gps_pos=None):
     """Compute raw continuous southward y-coordinate on Western Ave from live GPS (when enabled) or ETA."""
     if use_gps_pos is None:
         use_gps_pos = use_gps
+    if use_gps_pos and not bus_entry.get("past_origin") and bus_entry.get("gps_state") == "pre_trip":
+        # Bus is still northbound or on layover at the turnaround — pin to top of corridor (y=0)
+        return float(CORRIDOR_Y_TOP)
     lat = bus_entry.get("lat") if use_gps_pos else None
     if lat is not None:
         lat = float(lat)
@@ -358,6 +361,7 @@ def _update_predictions_locked(parsed_buses, now_ts=None):
             lat = item.lat
             lon = item.lon
             gps_ts = item.gps_timestamp
+            gps_state = item.gps_state
             trip_id = item.trip_id
             rich_preds.append(item)
         else:
@@ -368,15 +372,18 @@ def _update_predictions_locked(parsed_buses, now_ts=None):
             lat = None
             lon = None
             gps_ts = None
+            gps_state = ""
             trip_id = ""
 
         prev_entry = bus_cache.get(uid)
         prev_max_y = prev_entry.get("max_y") if prev_entry is not None else None
-        # Carry forward last known GPS fix only if still on the same trip
-        if lat is None and prev_entry is not None and use_gps and prev_entry.get("trip_id") == trip_id:
+        # Carry forward last known GPS fix only if still on the same trip and not pre_trip
+        if lat is None and gps_state != "pre_trip" and prev_entry is not None and use_gps and prev_entry.get("trip_id") == trip_id:
             lat = prev_entry.get("lat")
             lon = prev_entry.get("lon")
             gps_ts = prev_entry.get("gps_ts")
+            if lat is not None:
+                gps_state = "active"
         entry = {
             "uid": uid,
             "trip_id": trip_id,
@@ -388,6 +395,7 @@ def _update_predictions_locked(parsed_buses, now_ts=None):
             "lat": lat,
             "lon": lon,
             "gps_ts": gps_ts,
+            "gps_state": gps_state,
             "last_seen": now_ts,
         }
         entry["max_y"] = _clamp_monotonic_corridor_y(entry, _compute_corridor_raw_y(entry, now_ts), prev_max_y)
@@ -474,12 +482,18 @@ def fetch_cta_data():
                 _update_predictions_locked(parsed_buses)
                 parts = []
                 gps_n = 0
+                pre_n = 0
                 for b in corridor_buses:
                     if b.get("lat") is not None:
                         gps_n += 1
+                    elif b.get("gps_state") == "pre_trip":
+                        pre_n += 1
                     tag = "past" if b.get("past_origin") else (b.get("text") or "?")
                     parts.append(f"{b.get('uid', '?')}:{tag}")
-                summary = f"{provider.name.upper()} ({len(corridor_buses)} buses" + (f", {gps_n} GPS" if want_gps else "") + "): " + (", ".join(parts) if parts else "none")
+                gps_detail = ""
+                if want_gps:
+                    gps_detail = f", {gps_n} GPS" + (f", {pre_n} pre-trip" if pre_n else "")
+                summary = f"{provider.name.upper()} ({len(corridor_buses)} buses{gps_detail}): " + (", ".join(parts) if parts else "none")
                 should_log = was_err or summary != last_poll_summary
                 last_poll_summary = summary
             if should_log:
@@ -547,6 +561,7 @@ def _build_state_payload_locked():
             "past_origin": bool(b.get("past_origin")),
             "dest_eta": dest_eta,
             "has_gps": b.get("lat") is not None,
+            "gps_state": b.get("gps_state", ""),
         })
 
     wakeup_rem = max(0, int(round(600 - (time.time() - last_wakeup_time)))) if last_wakeup_time > 0 else 0
@@ -1190,7 +1205,10 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
         return (past, -eta_val, -(b.get("sort_val", 0)))
 
     ordered_buses = sorted(labeled_candidates, key=_eta_decreasing_key)
-    has_gps_flags = [bool(use_gps_pos and b.get("lat") is not None) for b in ordered_buses]
+    has_gps_flags = [
+        bool(use_gps_pos and (b.get("lat") is not None or b.get("gps_state") == "pre_trip"))
+        for b in ordered_buses
+    ]
     raw_dots = [_compute_y_dot(b) for b in ordered_buses]
 
     # Step 1: Ensure GPS-bearing buses themselves never invert along decreasing ETA order

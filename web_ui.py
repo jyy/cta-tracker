@@ -646,7 +646,12 @@ function applyState(s) {
       const color = busDotColor(b);
       const label = b.past_origin ? "Past Berteau" : (b.text === "DUE" ? "<1 min" : `${b.text.replace("m", "")} min`);
       const eta = b.dest_eta ? `Lane Tech ${b.dest_eta}` : "";
-      const gpsTag = (s.use_gps && b.has_gps) ? `<span style="font-size:0.68rem;color:var(--accent);border:1px solid rgba(30,175,255,0.4);border-radius:4px;padding:1px 4px;">GPS</span>` : "";
+      let gpsTag = "";
+      if (s.use_gps && b.has_gps) {
+        gpsTag = `<span style="font-size:0.68rem;color:var(--accent);border:1px solid rgba(30,175,255,0.4);border-radius:4px;padding:1px 4px;">GPS</span>`;
+      } else if (s.use_gps && b.gps_state === "pre_trip") {
+        gpsTag = `<span style="font-size:0.68rem;color:var(--amber);border:1px solid rgba(255,180,0,0.4);border-radius:4px;padding:1px 4px;">PRE-TRIP</span>`;
+      }
       return `<div class="bus-item">
         <div class="bus-left">
           <span class="dot" style="background:${color};"></span>

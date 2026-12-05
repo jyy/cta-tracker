@@ -61,6 +61,7 @@ class BusPrediction:
     lat: float | None = None
     lon: float | None = None
     gps_timestamp: int | None = None
+    gps_state: str = ""  # "active" (on predicted trip), "pre_trip" (northbound/layover), or ""
     # Downstream stop_id -> predicted unix epoch timestamp along the same trip
     downstream_arrivals: dict[str, int] = field(default_factory=dict)
 
@@ -416,18 +417,28 @@ def _attach_gps(
     by_vid: dict[str, tuple[float, float, int | None, str, float | None]],
     by_trip: dict[str, tuple[float, float, int | None, str, float | None]] | None = None,
 ) -> None:
-    """Attach GPS coordinates onto ``BusPrediction`` entries only when the vehicle is on that trip."""
+    """Attach GPS coordinates onto ``BusPrediction`` entries only when the vehicle is on that trip.
+
+    If a vehicle is found in ``VehiclePositions`` on a different trip (e.g. still driving
+    northbound or waiting on layover before starting this southbound trip), marks
+    ``pred.gps_state = "pre_trip"`` so the corridor display pins it at the top (y=0).
+    """
     by_trip = by_trip or {}
     for pred in preds:
         pos = None
+        seen_on_other_trip = False
         if pred.vehicle_id and pred.vehicle_id in by_vid:
             cand = by_vid[pred.vehicle_id]
             if _trip_ids_match(pred.trip_id, cand[3]):
                 pos = cand
+            else:
+                seen_on_other_trip = True
         elif pred.uid and pred.uid in by_vid:
             cand = by_vid[pred.uid]
             if _trip_ids_match(pred.trip_id, cand[3]):
                 pos = cand
+            else:
+                seen_on_other_trip = True
 
         if pos is None and pred.trip_id:
             if pred.trip_id in by_trip:
@@ -440,6 +451,11 @@ def _attach_gps(
 
         if pos is not None:
             pred.lat, pred.lon, pred.gps_timestamp = pos[0], pos[1], pos[2]
+            pred.gps_state = "active"
+        elif seen_on_other_trip and not pred.past_origin:
+            pred.gps_state = "pre_trip"
+        else:
+            pred.gps_state = ""
 
 
 # --- Legacy CTA BusTime v2 JSON Parser ---
