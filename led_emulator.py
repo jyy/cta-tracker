@@ -50,6 +50,9 @@ class RGBMatrixOptions:
         self.gpio_slowdown = 1
         self.brightness = 100
         self.pixel_mapper_config = ""
+        self.drop_privileges = True
+        self.drop_priv_user = "daemon"
+        self.drop_priv_group = "daemon"
         # Emulator-specific extensions
         self.emulator_scale = int(os.environ.get("CTA_EMULATOR_SCALE", "15"))
         self.emulator_1to1 = False
@@ -427,7 +430,7 @@ class _LEDMatrixRenderer:
             return stamp
 
         r, g, b = rgb
-        b_scale = 0.35 + 0.65 * (self.brightness / 100.0)
+        b_scale = 0.15 + 0.85 * (self.brightness / 100.0)
         er = ((r / 255.0) ** 0.76) * 255.0 * b_scale
         eg = ((g / 255.0) ** 0.76) * 255.0 * b_scale
         eb = ((b / 255.0) ** 0.76) * 255.0 * b_scale
@@ -895,7 +898,7 @@ class RGBMatrix:
         self.options = options or RGBMatrixOptions()
         self.width = self.options.cols * self.options.chain_length
         self.height = self.options.rows * self.options.parallel
-        self.brightness = self.options.brightness
+        self._brightness = max(1, min(100, int(self.options.brightness)))
 
         headless = getattr(self.options, "emulator_headless", False)
         use_cocoa = (
@@ -920,7 +923,7 @@ class RGBMatrix:
             cols=self.width,
             rows=self.height,
             cell_size=cell_size,
-            brightness=self.brightness,
+            brightness=self._brightness,
         )
 
         if getattr(self.options, "emulator_1to1", False):
@@ -950,6 +953,20 @@ class RGBMatrix:
             )
         else:
             self._window = _TkWindowBackend(self._renderer.img_w, self._renderer.img_h, title)
+
+    @property
+    def brightness(self):
+        return self._brightness
+
+    @brightness.setter
+    def brightness(self, value):
+        clamped = max(1, min(100, int(value)))
+        if clamped != self._brightness:
+            self._brightness = clamped
+            if hasattr(self, "_renderer"):
+                self._renderer.brightness = clamped
+                self._renderer._stamp_cache.clear()
+            self._last_pixels = None
 
     def CreateFrameCanvas(self):
         return FrameCanvas(self.width, self.height)

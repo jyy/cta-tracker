@@ -1,0 +1,691 @@
+"""Zero-dependency responsive web control UI for CTA Bus Tracker LED Matrix.
+
+Served directly by ``cta_tracker.py``'s built-in HTTP server (port 8080 by default)
+so brightness, display options, demo presets, and config persistence can be
+controlled live from any phone or computer on the local network.
+"""
+
+WEB_UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>CTA Bus Tracker — LED Matrix Control</title>
+<style>
+  :root {
+    --bg: #0c0f15;
+    --surface: #141923;
+    --surface-2: #1b2230;
+    --border: #263042;
+    --text: #edf2f7;
+    --muted: #8b99b0;
+    --accent: #1eafff;
+    --green: #00e64d;
+    --amber: #ffb400;
+    --orange: #ff8700;
+    --red: #ff3b3b;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    max-width: 560px;
+    margin: 0 auto;
+    padding: 16px 14px 96px;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .title-block h1 {
+    font-size: 1.15rem;
+    margin: 0;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .lt-badge {
+    display: inline-grid;
+    grid-template-columns: 7px 7px;
+    grid-template-rows: 7px 7px;
+    gap: 1px;
+    flex-shrink: 0;
+  }
+  .lt-badge span:nth-child(1), .lt-badge span:nth-child(4) { background: #009b41; border-radius: 1px; }
+  .lt-badge span:nth-child(2), .lt-badge span:nth-child(3) { background: #ebb40f; border-radius: 1px; }
+  .subtitle {
+    font-size: 0.78rem;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .status-pill {
+    font-size: 0.74rem;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .status-pill.live { color: var(--green); border-color: rgba(0, 230, 77, 0.35); }
+  .status-pill.demo { color: var(--amber); border-color: rgba(255, 180, 0, 0.35); }
+  .status-pill.sleep { color: var(--muted); }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    margin-bottom: 12px;
+  }
+  .card-title {
+    font-size: 0.75rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin: 0 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .slider-group { margin-bottom: 14px; }
+  .slider-group:last-child { margin-bottom: 0; }
+  .slider-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 6px;
+  }
+  .slider-label { font-size: 0.92rem; font-weight: 600; }
+  .slider-hint { font-size: 0.74rem; color: var(--muted); margin-top: 2px; }
+  .slider-val {
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+    font-size: 0.95rem;
+    color: var(--accent);
+    min-width: 42px;
+    text-align: right;
+  }
+  input[type="range"] {
+    width: 100%;
+    height: 30px;
+    accent-color: var(--accent);
+    cursor: pointer;
+    margin: 0;
+  }
+  .quick-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .chip {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 6px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .chip:hover { border-color: var(--accent); }
+  .chip.active {
+    background: rgba(30, 175, 255, 0.16);
+    border-color: var(--accent);
+    color: #fff;
+  }
+
+  .control-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 0;
+    border-top: 1px solid rgba(38, 48, 66, 0.65);
+  }
+  .control-row:first-of-type { border-top: none; padding-top: 0; }
+  .control-row:last-of-type { padding-bottom: 0; }
+  .control-label { font-size: 0.9rem; font-weight: 500; }
+  .control-sub { font-size: 0.73rem; color: var(--muted); margin-top: 2px; }
+
+  .seg {
+    display: inline-flex;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .seg button {
+    background: transparent;
+    color: var(--muted);
+    border: none;
+    border-radius: 7px;
+    padding: 7px 11px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    min-height: 34px;
+  }
+  .seg button.active {
+    background: var(--accent);
+    color: #06131f;
+  }
+  .seg button:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .btn-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+  }
+  .btn-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .btn {
+    background: var(--surface-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 10px;
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+    min-height: 42px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    text-align: center;
+  }
+  .btn:hover { border-color: #465878; }
+  .btn.active {
+    background: rgba(30, 175, 255, 0.18);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .btn.live-btn.active {
+    background: rgba(0, 230, 77, 0.16);
+    border-color: var(--green);
+    color: #caffdb;
+  }
+  .btn.warn { border-color: rgba(255, 135, 0, 0.4); }
+  .btn.danger { border-color: rgba(255, 59, 59, 0.4); }
+  .btn.primary {
+    background: var(--accent);
+    color: #05131f;
+    border-color: var(--accent);
+  }
+  .btn.primary:disabled { opacity: 0.45; cursor: default; }
+
+  .bus-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .bus-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--surface-2);
+    border-radius: 9px;
+    padding: 8px 11px;
+    font-size: 0.88rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .bus-left { display: flex; align-items: center; gap: 9px; font-weight: 600; }
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .bus-cd { font-weight: 700; }
+  .empty-note { color: var(--muted); font-size: 0.84rem; text-align: center; padding: 6px 0; }
+
+  .save-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(15, 20, 29, 0.94);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-top: 1px solid var(--border);
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+  }
+  .save-inner {
+    max-width: 560px;
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .save-meta {
+    min-width: 0;
+    flex: 1;
+  }
+  .save-status {
+    font-size: 0.8rem;
+    font-weight: 600;
+  }
+  .save-status.dirty { color: var(--amber); }
+  .save-status.clean { color: var(--green); }
+  .save-path {
+    font-size: 0.69rem;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .save-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .save-actions .btn {
+    min-height: 38px;
+    padding: 8px 13px;
+    font-size: 0.82rem;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title-block">
+      <h1>
+        <span class="lt-badge" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+        CTA Matrix Control
+      </h1>
+      <div class="subtitle" id="headerSub">Route 49 • Berteau → Lane Tech</div>
+    </div>
+    <span class="status-pill" id="statusPill">Connecting…</span>
+  </header>
+
+  <section class="card">
+    <div class="card-title">
+      <span>Brightness &amp; Bloom Control</span>
+      <span id="clockTag" style="color:var(--amber);font-variant-numeric:tabular-nums;">--:--</span>
+    </div>
+
+    <div class="slider-group">
+      <div class="slider-header">
+        <div>
+          <div class="slider-label">Panel Brightness</div>
+          <div class="slider-hint">Hardware LED PWM duty cycle (live)</div>
+        </div>
+        <div class="slider-val" id="brightVal">45%</div>
+      </div>
+      <input id="brightSlider" type="range" min="5" max="100" step="1" value="45">
+      <div class="quick-row" id="brightChips">
+        <button type="button" class="chip" data-bright="20">20%</button>
+        <button type="button" class="chip" data-bright="35">35%</button>
+        <button type="button" class="chip" data-bright="50">50%</button>
+        <button type="button" class="chip" data-bright="75">75%</button>
+      </div>
+    </div>
+
+    <div class="slider-group">
+      <div class="slider-header">
+        <div>
+          <div class="slider-label">Small Font Text Brightness</div>
+          <div class="slider-hint">Dims 3×5 clock &amp; ETAs to prevent blooming while keeping dots crisp</div>
+        </div>
+        <div class="slider-val" id="textBrightVal">75%</div>
+      </div>
+      <input id="textBrightSlider" type="range" min="30" max="100" step="1" value="75">
+      <div class="quick-row" id="textChips">
+        <button type="button" class="chip" data-text="45">45%</button>
+        <button type="button" class="chip" data-text="65">65%</button>
+        <button type="button" class="chip" data-text="80">80%</button>
+        <button type="button" class="chip" data-text="100">100%</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-title"><span>Display &amp; Feed</span></div>
+
+    <div class="control-row">
+      <div>
+        <div class="control-label">Layout View</div>
+        <div class="control-sub">Western Ave map vs. Classic runner</div>
+      </div>
+      <div class="seg" role="group" aria-label="Display view">
+        <button type="button" id="viewCorridor" data-view="corridor">Corridor</button>
+        <button type="button" id="viewClassic" data-view="classic">Classic</button>
+      </div>
+    </div>
+
+    <div class="control-row">
+      <div>
+        <div class="control-label">Past-Berteau ETA</div>
+        <div class="control-sub">Show Lane Tech ETA after passing Berteau</div>
+      </div>
+      <div class="seg" role="group" aria-label="Past-Berteau ETA">
+        <button type="button" id="pastShow" data-past="true">Show</button>
+        <button type="button" id="pastHide" data-past="false">Dot Only</button>
+      </div>
+    </div>
+
+    <div class="control-row">
+      <div>
+        <div class="control-label">CTA API Provider</div>
+        <div class="control-sub">Hot-swap live transit feed</div>
+      </div>
+      <div class="seg" role="group" aria-label="API Provider">
+        <button type="button" id="provGtfs" data-prov="gtfs">GTFS-RT</button>
+        <button type="button" id="provBustime" data-prov="bustime">BusTime</button>
+      </div>
+    </div>
+
+    <div class="control-row">
+      <div>
+        <div class="control-label">Matrix Power</div>
+        <div class="control-sub">Wake for 10m outside commute hours</div>
+      </div>
+      <div class="seg" role="group" aria-label="Matrix power">
+        <button type="button" id="btnWake">Wake</button>
+        <button type="button" id="btnSleep">Sleep</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-title"><span>Live &amp; Demo Modes</span></div>
+    <div class="btn-grid">
+      <button type="button" class="btn live-btn" id="modeLive">Live CTA Data</button>
+      <button type="button" class="btn" id="modeAuto">Auto Demo</button>
+      <button type="button" class="btn" data-preset="1">Preset 1: 6m + Past</button>
+      <button type="button" class="btn" data-preset="2">Preset 2: Bunched</button>
+      <button type="button" class="btn" data-preset="3">Preset 3: Hurry 2m</button>
+      <button type="button" class="btn" data-preset="4">Preset 4: &lt;1m DUE</button>
+      <button type="button" class="btn" data-preset="5">Preset 5: Wait 10m</button>
+      <button type="button" class="btn" id="btnCycleDiag">Cycle Diag</button>
+    </div>
+    <div class="btn-grid-3">
+      <button type="button" class="btn" data-diag="NONE">NONE</button>
+      <button type="button" class="btn warn" data-diag="LOAD">LOAD</button>
+      <button type="button" class="btn danger" data-diag="ERR">ERR</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-title">
+      <span>Current Board</span>
+      <span id="providerTag" style="color:var(--muted);">—</span>
+    </div>
+    <div class="bus-list" id="busList">
+      <div class="empty-note">Loading board state…</div>
+    </div>
+  </section>
+</div>
+
+<div class="save-bar">
+  <div class="save-inner">
+    <div class="save-meta">
+      <div class="save-status clean" id="saveStatus">Saved</div>
+      <div class="save-path" id="configPath">~/.config/cta-tracker/cta-tracker.json</div>
+    </div>
+    <div class="save-actions">
+      <button type="button" class="btn" id="btnRevert" title="Reload saved values from config file">Revert</button>
+      <button type="button" class="btn primary" id="btnSave">Save Config</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let latestState = null;
+let draggingSlider = false;
+let sliderTimer = null;
+
+async function postJson(url, payload) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {})
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "Request failed");
+  applyState(data);
+  return data;
+}
+
+function sendBrightnessDebounced() {
+  clearTimeout(sliderTimer);
+  sliderTimer = setTimeout(async () => {
+    try {
+      await postJson("/api/settings", {
+        brightness: parseInt($("brightSlider").value, 10),
+        text_brightness: parseInt($("textBrightSlider").value, 10)
+      });
+    } catch (e) {
+      console.error(e);
+    }
+  }, 55);
+}
+
+function isDirty(s) {
+  if (!s || !s.saved_config) return true;
+  const c = s.saved_config;
+  return (
+    c.brightness !== s.brightness ||
+    c.text_brightness !== s.text_brightness ||
+    c.display_mode !== s.display_mode ||
+    Boolean(c.show_past_eta) !== Boolean(s.show_past_eta) ||
+    (c.provider && s.provider && c.provider !== "auto" && c.provider !== s.provider)
+  );
+}
+
+function busDotColor(b) {
+  if (b.past_origin) return "#1eafff";
+  if (b.text === "DUE" || b.sort_val <= 1) return "#ff3b3b";
+  if (b.sort_val <= 3) return "#ff8700";
+  if (b.sort_val <= 7) return "#00e64d";
+  return "#dce6ff";
+}
+
+function applyState(s) {
+  latestState = s;
+
+  const route = s.route || "49";
+  const stop = s.stop_id || "8189";
+  $("headerSub").textContent = `Route ${route} • Stop ${stop} → Lane Tech`;
+  $("clockTag").textContent = s.display_clock || "--:--";
+  $("providerTag").textContent = (s.provider || "none").toUpperCase();
+  $("configPath").textContent = s.config_path || "~/.config/cta-tracker/cta-tracker.json";
+
+  const pill = $("statusPill");
+  if (!s.active_hours) {
+    pill.textContent = "Sleeping";
+    pill.className = "status-pill sleep";
+  } else if (s.demo_mode) {
+    pill.textContent = s.demo_label || "Demo";
+    pill.className = "status-pill demo";
+  } else {
+    pill.textContent = `Live • ${(s.provider || "").toUpperCase()}`;
+    pill.className = "status-pill live";
+  }
+
+  if (!draggingSlider) {
+    $("brightSlider").value = s.brightness;
+    $("textBrightSlider").value = s.text_brightness;
+  }
+  $("brightVal").textContent = `${$("brightSlider").value}%`;
+  $("textBrightVal").textContent = `${$("textBrightSlider").value}%`;
+
+  document.querySelectorAll("#brightChips .chip").forEach((el) => {
+    el.classList.toggle("active", parseInt(el.dataset.bright, 10) === s.brightness);
+  });
+  document.querySelectorAll("#textChips .chip").forEach((el) => {
+    el.classList.toggle("active", parseInt(el.dataset.text, 10) === s.text_brightness);
+  });
+
+  $("viewCorridor").classList.toggle("active", s.display_mode === "corridor");
+  $("viewClassic").classList.toggle("active", s.display_mode === "classic");
+  $("pastShow").classList.toggle("active", Boolean(s.show_past_eta));
+  $("pastHide").classList.toggle("active", !s.show_past_eta);
+
+  const avail = new Set(s.available_providers || []);
+  $("provGtfs").disabled = !avail.has("gtfs");
+  $("provBustime").disabled = !avail.has("bustime");
+  $("provGtfs").classList.toggle("active", s.provider === "gtfs");
+  $("provBustime").classList.toggle("active", s.provider === "bustime");
+
+  $("btnWake").classList.toggle("active", Boolean(s.active_hours));
+  $("btnSleep").classList.toggle("active", !s.active_hours);
+
+  $("modeLive").classList.toggle("active", !s.demo_mode && Boolean(s.active_hours));
+  $("modeAuto").classList.toggle("active", s.demo_mode === "auto");
+  document.querySelectorAll("[data-preset]").forEach((el) => {
+    el.classList.toggle("active", s.demo_mode === "preset" && s.active_preset === el.dataset.preset);
+  });
+  document.querySelectorAll("[data-diag]").forEach((el) => {
+    el.classList.toggle("active", s.demo_mode === "preset" && s.diag_state === el.dataset.diag);
+  });
+
+  const busList = $("busList");
+  if (!s.active_hours) {
+    busList.innerHTML = `<div class="empty-note">Matrix is blank (sleeping). Tap <strong>Wake</strong> to display.</div>`;
+  } else if (s.fetch_error) {
+    busList.innerHTML = `<div class="empty-note" style="color:var(--red);">ERR — API error state</div>`;
+  } else if (!s.first_fetch_done) {
+    busList.innerHTML = `<div class="empty-note">LOAD — Waiting for CTA feed…</div>`;
+  } else if (!s.buses || s.buses.length === 0) {
+    busList.innerHTML = `<div class="empty-note">NONE — No upcoming buses</div>`;
+  } else {
+    busList.innerHTML = s.buses.map((b) => {
+      const color = busDotColor(b);
+      const label = b.past_origin ? "Past Berteau" : (b.text === "DUE" ? "<1 min" : `${b.text.replace("m", "")} min`);
+      const eta = b.dest_eta ? `Lane Tech ${b.dest_eta}` : "";
+      return `<div class="bus-item">
+        <div class="bus-left">
+          <span class="dot" style="background:${color};"></span>
+          <span>${eta || "Approaching"}</span>
+        </div>
+        <span class="bus-cd" style="color:${color};">${label}</span>
+      </div>`;
+    }).join("");
+  }
+
+  const dirty = isDirty(s);
+  const saveStatus = $("saveStatus");
+  if (s.config_exists && !dirty) {
+    saveStatus.textContent = "Saved to config";
+    saveStatus.className = "save-status clean";
+  } else if (!s.config_exists) {
+    saveStatus.textContent = "Not yet saved";
+    saveStatus.className = "save-status dirty";
+  } else {
+    saveStatus.textContent = "Unsaved changes";
+    saveStatus.className = "save-status dirty";
+  }
+  $("btnRevert").disabled = !s.config_exists;
+}
+
+$("brightSlider").addEventListener("pointerdown", () => { draggingSlider = true; });
+$("brightSlider").addEventListener("pointerup", () => { draggingSlider = false; });
+$("brightSlider").addEventListener("input", () => {
+  $("brightVal").textContent = `${$("brightSlider").value}%`;
+  sendBrightnessDebounced();
+});
+$("brightSlider").addEventListener("change", () => {
+  draggingSlider = false;
+  sendBrightnessDebounced();
+});
+
+$("textBrightSlider").addEventListener("pointerdown", () => { draggingSlider = true; });
+$("textBrightSlider").addEventListener("pointerup", () => { draggingSlider = false; });
+$("textBrightSlider").addEventListener("input", () => {
+  $("textBrightVal").textContent = `${$("textBrightSlider").value}%`;
+  sendBrightnessDebounced();
+});
+$("textBrightSlider").addEventListener("change", () => {
+  draggingSlider = false;
+  sendBrightnessDebounced();
+});
+
+document.querySelectorAll("#brightChips .chip").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/settings", { brightness: parseInt(el.dataset.bright, 10) }));
+});
+document.querySelectorAll("#textChips .chip").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/settings", { text_brightness: parseInt(el.dataset.text, 10) }));
+});
+document.querySelectorAll("[data-view]").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/settings", { display_mode: el.dataset.view }));
+});
+document.querySelectorAll("[data-past]").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/settings", { show_past_eta: el.dataset.past === "true" }));
+});
+document.querySelectorAll("[data-prov]").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/settings", { provider: el.dataset.prov }));
+});
+
+$("btnWake").addEventListener("click", () => postJson("/api/action", { action: "wake" }));
+$("btnSleep").addEventListener("click", () => postJson("/api/action", { action: "sleep" }));
+$("modeLive").addEventListener("click", () => postJson("/api/action", { action: "live" }));
+$("modeAuto").addEventListener("click", () => postJson("/api/action", { action: "auto" }));
+$("btnCycleDiag").addEventListener("click", () => postJson("/api/action", { action: "diag_cycle" }));
+document.querySelectorAll("[data-preset]").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/action", { action: "preset", preset: el.dataset.preset }));
+});
+document.querySelectorAll("[data-diag]").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/action", { action: "diag", state: el.dataset.diag }));
+});
+
+$("btnSave").addEventListener("click", async () => {
+  const btn = $("btnSave");
+  btn.disabled = true;
+  try {
+    await postJson("/api/save", {});
+    $("saveStatus").textContent = "Saved!";
+    $("saveStatus").className = "save-status clean";
+  } catch (e) {
+    $("saveStatus").textContent = `Save failed: ${e.message}`;
+    $("saveStatus").className = "save-status dirty";
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("btnRevert").addEventListener("click", () => postJson("/api/reload_config", {}));
+
+async function pollState() {
+  try {
+    const res = await fetch("/api/state");
+    if (res.ok) applyState(await res.json());
+  } catch (_) {}
+}
+
+pollState();
+setInterval(pollState, 2000);
+</script>
+</body>
+</html>
+"""

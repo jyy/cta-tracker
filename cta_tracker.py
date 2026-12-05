@@ -8,6 +8,13 @@ import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+try:
+    import pwd
+    import grp
+except ImportError:
+    pwd = None
+    grp = None
+
 from cta_providers import (
     BENIGN_CTA_ERRORS,
     BusPrediction,
@@ -17,6 +24,7 @@ from cta_providers import (
     format_provider_comparison,
     parse_bustime_predictions,
 )
+from web_ui import WEB_UI_HTML
 
 _COMPARE_ONLY = "--compare-apis" in sys.argv and "--emulate" not in sys.argv and "--demo" not in sys.argv
 _FORCE_EMULATE = (
@@ -59,6 +67,8 @@ STOP_ID = os.environ.get("CTA_STOP_ID")
 # Destination stop along the route (defaults to 8195 = Western & Addison / Lane Tech when tracking 8189)
 DEST_STOP_ID = os.environ.get("CTA_DEST_STOP_ID") or ("8195" if STOP_ID == "8189" or not STOP_ID else "")
 DISPLAY_MODE_DEFAULT = os.environ.get("CTA_DISPLAY_MODE", "corridor").strip().lower()
+DEFAULT_BRIGHTNESS = max(5, min(100, int(os.environ.get("CTA_BRIGHTNESS", "45"))))
+DEFAULT_TEXT_BRIGHTNESS = max(30, min(100, int(os.environ.get("CTA_TEXT_BRIGHTNESS", "75"))))
 
 # Global state for predictions (guarded by state_lock)
 state_lock = threading.Lock()
@@ -68,6 +78,7 @@ latest_trip_predictions = []
 fetch_error = False
 first_fetch_done = False
 last_wakeup_time = 0
+force_sleep = False
 wakeup_event = threading.Event()
 start_time = time.time()
 bus_cache = {}
@@ -76,12 +87,19 @@ small_font = None
 active_provider = None
 display_mode = DISPLAY_MODE_DEFAULT if DISPLAY_MODE_DEFAULT in ("corridor", "classic") else "corridor"
 show_past_eta = os.environ.get("CTA_SHOW_PAST_ETA", "1").lower() not in ("0", "false", "no")
+panel_brightness = DEFAULT_BRIGHTNESS
+text_brightness = DEFAULT_TEXT_BRIGHTNESS
+saved_config = {}
+config_file_exists = False
 
-# Emulator / preview state (inactive in production hardware mode)
+# Emulator / preview state (also controllable via Web UI on Pi hardware)
 always_active = False
 demo_mode = None  # None = live API, "auto" = countdown demo, "preset" = manual state
 demo_clock_hm = None  # Optional (hour, minute) override for morning-commute demo previews
 demo_diag_idx = 0
+demo_active_preset = None
+demo_diag_state = None
+demo_label = ""
 
 # Matrix Rotation: 0, 90, 180, or 270 (Counter-clockwise is 270)
 MATRIX_ROTATION = 270
@@ -90,6 +108,110 @@ MATRIX_ROTATION = 270
 CORRIDOR_Y_TOP = 0
 CORRIDOR_Y_BERTEAU = 15
 CORRIDOR_Y_LANETECH = 30
+
+def _resolve_runtime_user():
+    """Return (username, groupname, uid, gid, home_dir) for config persistence & Pi privilege drop."""
+    if pwd is None:
+        return (None, None, None, None, os.path.expanduser("~"))
+
+    target_user = os.environ.get("CTA_USER") or os.environ.get("SUDO_USER")
+    pw = None
+    if target_user:
+        try:
+            pw = pwd.getpwnam(target_user)
+        except KeyError:
+            pw = None
+
+    # Under systemd running as root (no SUDO_USER), infer the real owner from the repo directory
+    if pw is None and hasattr(os, "geteuid") and os.geteuid() == 0:
+        try:
+            st = os.stat(os.path.dirname(os.path.abspath(__file__)))
+            if st.st_uid != 0:
+                pw = pwd.getpwuid(st.st_uid)
+        except OSError:
+            pw = None
+
+    if pw is None:
+        try:
+            pw = pwd.getpwuid(os.getuid())
+        except Exception:
+            return (None, None, None, None, os.path.expanduser("~"))
+
+    groupname = None
+    if grp is not None:
+        try:
+            groupname = grp.getgrgid(pw.pw_gid).gr_name
+        except KeyError:
+            groupname = None
+    return (pw.pw_name, groupname, pw.pw_uid, pw.pw_gid, pw.pw_dir)
+
+def get_config_path():
+    """Return path to persisted JSON config (~/.config/cta-tracker/cta-tracker.json)."""
+    override = os.environ.get("CTA_CONFIG_PATH")
+    if override:
+        return os.path.expanduser(override)
+    _, _, _, _, home_dir = _resolve_runtime_user()
+    return os.path.join(home_dir, ".config", "cta-tracker", "cta-tracker.json")
+
+def _normalize_config(raw):
+    """Validate and clamp a loaded config dict into safe persisted fields."""
+    cfg = {}
+    if not isinstance(raw, dict):
+        return cfg
+    if "brightness" in raw:
+        try:
+            cfg["brightness"] = max(5, min(100, int(raw["brightness"])))
+        except (TypeError, ValueError):
+            pass
+    if "text_brightness" in raw:
+        try:
+            cfg["text_brightness"] = max(30, min(100, int(raw["text_brightness"])))
+        except (TypeError, ValueError):
+            pass
+    if raw.get("display_mode") in ("corridor", "classic"):
+        cfg["display_mode"] = raw["display_mode"]
+    if isinstance(raw.get("show_past_eta"), bool):
+        cfg["show_past_eta"] = raw["show_past_eta"]
+    if raw.get("provider") in ("auto", "gtfs", "bustime"):
+        cfg["provider"] = raw["provider"]
+    return cfg
+
+def load_user_config():
+    """Load persisted JSON config from disk if present. Returns (config_dict, exists)."""
+    global saved_config, config_file_exists
+    path = get_config_path()
+    if not os.path.exists(path):
+        saved_config = {}
+        config_file_exists = False
+        return {}, False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        norm = _normalize_config(data)
+        saved_config = dict(norm)
+        config_file_exists = True
+        return norm, True
+    except Exception as e:
+        print(f"Warning: could not read config {path}: {e}")
+        saved_config = {}
+        config_file_exists = False
+        return {}, False
+
+def save_user_config(cfg_dict):
+    """Atomically write settings JSON to ~/.config/cta-tracker/cta-tracker.json."""
+    global saved_config, config_file_exists
+    path = get_config_path()
+    norm = _normalize_config(cfg_dict)
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(norm, f, indent=2)
+        f.write("\n")
+    os.replace(tmp_path, path)
+    saved_config = dict(norm)
+    config_file_exists = True
+    return path, norm
 
 def _compute_corridor_raw_y(bus_entry, now_ts):
     """Compute raw continuous southward y-coordinate on Western Ave from ETA."""
@@ -125,6 +247,9 @@ def _reset_state_locked():
 
 def is_active_hours(now_dt=None, now_ts=None):
     """Returns True if within scheduled hours or if manually woken up recently."""
+    if force_sleep:
+        return False
+
     if always_active:
         return True
 
@@ -292,11 +417,250 @@ def fetch_cta_data():
 
         wakeup_event.wait(15) # Poll every 15 seconds
 
-# --- HTTP Server for Homebridge ---
+# --- HTTP Server for Homebridge & Web Control UI ---
+def _available_providers():
+    avail = []
+    if CTA_GTFS_API_KEY:
+        avail.append("gtfs")
+    if CTA_API_KEY:
+        avail.append("bustime")
+    return avail
+
+def _current_persisted_dict_locked():
+    return {
+        "brightness": int(panel_brightness),
+        "text_brightness": int(text_brightness),
+        "display_mode": display_mode,
+        "show_past_eta": bool(show_past_eta),
+        "provider": active_provider.name if active_provider else "auto",
+    }
+
+def _build_state_payload_locked():
+    now_dt = datetime.now()
+    active = is_active_hours(now_dt=now_dt)
+    sim_hm = demo_clock_hm if demo_mode is not None else None
+    disp_now = _get_demo_now(sim_hm) if sim_hm is not None else now_dt
+    ch, cm = _format_12h_hm(disp_now)
+
+    buses_out = []
+    for b in corridor_buses:
+        dest_eta = ""
+        if b.get("dest_epoch"):
+            eh, em = _format_12h_hm(datetime.fromtimestamp(b["dest_epoch"]))
+            dest_eta = f"{eh}:{em}"
+        buses_out.append({
+            "uid": b.get("uid", ""),
+            "text": b.get("text", ""),
+            "sort_val": b.get("sort_val", 99),
+            "past_origin": bool(b.get("past_origin")),
+            "dest_eta": dest_eta,
+        })
+
+    return {
+        "uptime_seconds": round(time.time() - start_time, 1),
+        "active_hours": active,
+        "force_sleep": force_sleep,
+        "route": ROUTE or "49",
+        "stop_id": STOP_ID or "8189",
+        "dest_stop_id": DEST_STOP_ID or "8195",
+        "provider": active_provider.name if active_provider else "none",
+        "available_providers": _available_providers(),
+        "display_mode": display_mode,
+        "show_past_eta": bool(show_past_eta),
+        "brightness": int(panel_brightness),
+        "text_brightness": int(text_brightness),
+        "demo_mode": demo_mode,
+        "active_preset": demo_active_preset,
+        "diag_state": demo_diag_state,
+        "demo_label": demo_label,
+        "display_clock": f"{ch}:{cm}",
+        "fetch_error": fetch_error,
+        "first_fetch_done": first_fetch_done,
+        "buses": buses_out,
+        "config_path": get_config_path(),
+        "config_exists": config_file_exists,
+        "saved_config": dict(saved_config),
+    }
+
+def _apply_settings_locked(data):
+    """Apply live settings updates under state_lock. Returns optional subtitle update string."""
+    global panel_brightness, text_brightness, display_mode, show_past_eta, active_provider
+    global demo_mode, demo_clock_hm, demo_active_preset, demo_diag_state, demo_label, force_sleep, last_wakeup_time
+
+    if "brightness" in data and data["brightness"] is not None:
+        panel_brightness = max(5, min(100, int(data["brightness"])))
+    if "text_brightness" in data and data["text_brightness"] is not None:
+        text_brightness = max(30, min(100, int(data["text_brightness"])))
+    if data.get("display_mode") in ("corridor", "classic"):
+        display_mode = data["display_mode"]
+    if "show_past_eta" in data and isinstance(data["show_past_eta"], bool):
+        show_past_eta = data["show_past_eta"]
+    if data.get("provider") in ("gtfs", "bustime"):
+        req_prov = data["provider"]
+        if req_prov not in _available_providers():
+            raise ValueError(f"Provider '{req_prov}' API key is not configured in .env")
+        if active_provider is None or active_provider.name != req_prov:
+            active_provider = create_provider(req_prov, CTA_GTFS_API_KEY, CTA_API_KEY)
+            if demo_mode is None:
+                _reset_state_locked()
+                wakeup_event.set()
+            print(f"Switched CTA API provider to: {active_provider.name.upper()}")
+
+    if demo_mode:
+        return demo_label or "Demo"
+    return f"Live ({active_provider.name.upper() if active_provider else 'NONE'}) Stop {STOP_ID or '8189'}"
+
+def _apply_action_locked(action, payload=None):
+    """Apply mode/demo/power actions under state_lock. Returns (subtitle_label, step_auto_bool)."""
+    global always_active, last_wakeup_time, force_sleep, demo_mode, demo_clock_hm
+    global demo_diag_idx, demo_active_preset, demo_diag_state, demo_label
+    global predictions, corridor_buses, fetch_error, first_fetch_done
+
+    payload = payload or {}
+
+    if action == "preset":
+        key = str(payload.get("preset", ""))
+        if key not in DEMO_PRESETS:
+            raise ValueError(f"Unknown preset: {key}")
+        spec_list, label, hm = DEMO_PRESETS[key]
+        sim_now_ts = _get_demo_now(hm).timestamp()
+        classic, corr = _build_demo_entries(spec_list, now_ts=sim_now_ts)
+        force_sleep = False
+        last_wakeup_time = time.time()
+        if EMULATOR_MODE:
+            always_active = True
+        demo_mode = "preset"
+        demo_clock_hm = hm
+        demo_active_preset = key
+        demo_diag_state = None
+        demo_label = label
+        predictions = classic
+        corridor_buses = corr
+        fetch_error = False
+        first_fetch_done = True
+        return label, False
+
+    if action in ("diag", "diag_cycle"):
+        states = ("NONE", "LOAD", "ERR")
+        if action == "diag_cycle":
+            st_name = states[demo_diag_idx % 3]
+            demo_diag_idx += 1
+        else:
+            st_name = str(payload.get("state", "NONE")).upper()
+            if st_name not in states:
+                raise ValueError(f"Unknown diagnostic state: {st_name}")
+        force_sleep = False
+        last_wakeup_time = time.time()
+        if EMULATOR_MODE:
+            always_active = True
+        demo_mode = "preset"
+        demo_clock_hm = (7, 34)
+        demo_active_preset = None
+        demo_diag_state = st_name
+        predictions = []
+        corridor_buses = []
+        if st_name == "NONE":
+            fetch_error = False
+            first_fetch_done = True
+        elif st_name == "LOAD":
+            fetch_error = False
+            first_fetch_done = False
+        else:
+            fetch_error = True
+            first_fetch_done = True
+        demo_label = f"Diag: {st_name}"
+        return demo_label, False
+
+    if action == "auto":
+        force_sleep = False
+        last_wakeup_time = time.time()
+        if EMULATOR_MODE:
+            always_active = True
+        demo_mode = "auto"
+        demo_active_preset = None
+        demo_diag_state = None
+        demo_label = "Auto Demo"
+        return "Demo: Auto Countdown", True
+
+    if action == "live":
+        if active_provider is None or not (ROUTE and STOP_ID):
+            raise ValueError("Live mode unavailable: configure .env via ./setup.py first.")
+        force_sleep = False
+        last_wakeup_time = time.time()
+        if EMULATOR_MODE:
+            always_active = True
+        demo_mode = None
+        demo_clock_hm = None
+        demo_active_preset = None
+        demo_diag_state = None
+        demo_label = ""
+        _reset_state_locked()
+        wakeup_event.set()
+        return f"Live ({active_provider.name.upper()}) Stop {STOP_ID}", False
+
+    if action == "wake":
+        force_sleep = False
+        last_wakeup_time = time.time()
+        if EMULATOR_MODE:
+            always_active = True
+        if demo_mode is None and not (active_provider is not None and ROUTE and STOP_ID):
+            demo_mode = "auto"
+            demo_label = "Auto Demo"
+            return "Demo: Auto Countdown", True
+        wakeup_event.set()
+        return (demo_label or "Awake"), (demo_mode == "auto")
+
+    if action == "sleep":
+        force_sleep = True
+        always_active = False
+        last_wakeup_time = 0
+        demo_mode = None
+        demo_clock_hm = None
+        demo_active_preset = None
+        demo_diag_state = None
+        demo_label = ""
+        _reset_state_locked()
+        return "Sleeping (Blank / curl :8080/wakeup)", False
+
+    if action == "toggle_sleep":
+        return _apply_action_locked("sleep" if is_active_hours() else "wake")
+
+    raise ValueError(f"Unknown action: {action}")
+
 class WakeupHandler(BaseHTTPRequestHandler):
+    def _send_json(self, code, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        if length > 65536:
+            raise ValueError("Request body too large")
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
     def do_GET(self):
-        global last_wakeup_time
-        if self.path == '/wakeup':
+        global last_wakeup_time, force_sleep
+        path = self.path.split("?", 1)[0]
+
+        if path in ("/", "/index.html"):
+            body = WEB_UI_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path == "/wakeup":
             with state_lock:
                 # If the board is already awake, ignore the ping completely
                 # so we don't extend the timer or reset the display.
@@ -304,6 +668,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
                     already_active = True
                 else:
                     already_active = False
+                    force_sleep = False
                     # Clear old state so we show LOAD rather than stale predictions
                     _reset_state_locked()
                     last_wakeup_time = time.time()
@@ -315,31 +680,109 @@ class WakeupHandler(BaseHTTPRequestHandler):
                 return
 
             self.send_response(200)
-            self.send_header('Content-type', 'text/plain')
+            self.send_header("Content-type", "text/plain")
             self.end_headers()
             self.wfile.write(b"Woke up for 10 minutes")
-        elif self.path == '/status':
+            return
+
+        if path == "/status":
             with state_lock:
                 active = is_active_hours()
                 prov_name = "demo" if demo_mode is not None else (active_provider.name if active_provider else "none")
                 view_name = display_mode
-            body = json.dumps({
+                bright = int(panel_brightness)
+                t_bright = int(text_brightness)
+                past_eta = bool(show_past_eta)
+            self._send_json(200, {
                 "uptime_seconds": round(time.time() - start_time, 1),
                 "active_hours": active,
                 "provider": prov_name,
                 "display_mode": view_name,
-            }).encode()
-            self.send_response(200)
-            self.send_header('Content-type', 'application/json')
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_response(404)
-            self.end_headers()
+                "brightness": bright,
+                "text_brightness": t_bright,
+                "show_past_eta": past_eta,
+            })
+            return
+
+        if path == "/api/state":
+            with state_lock:
+                payload = _build_state_payload_locked()
+            self._send_json(200, payload)
+            return
+
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        try:
+            data = self._read_json_body()
+        except Exception as e:
+            self._send_json(400, {"error": f"Invalid JSON: {e}"})
+            return
+
+        if path == "/api/settings":
+            try:
+                with state_lock:
+                    sub_label = _apply_settings_locked(data)
+                    payload = _build_state_payload_locked()
+                _update_emulator_subtitle(sub_label)
+                self._send_json(200, payload)
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+            return
+
+        if path == "/api/action":
+            try:
+                action = str(data.get("action", "")).strip()
+                with state_lock:
+                    sub_label, need_auto_step = _apply_action_locked(action, data)
+                if need_auto_step:
+                    _step_auto_demo()
+                with state_lock:
+                    payload = _build_state_payload_locked()
+                _update_emulator_subtitle(sub_label)
+                self._send_json(200, payload)
+            except Exception as e:
+                self._send_json(400, {"error": str(e)})
+            return
+
+        if path == "/api/save":
+            try:
+                with state_lock:
+                    cfg_to_save = _current_persisted_dict_locked()
+                    save_user_config(cfg_to_save)
+                    payload = _build_state_payload_locked()
+                self._send_json(200, payload)
+            except Exception as e:
+                self._send_json(500, {"error": f"Could not save config: {e}"})
+            return
+
+        if path == "/api/reload_config":
+            try:
+                with state_lock:
+                    cfg, exists = load_user_config()
+                    if exists and cfg:
+                        # Avoid failing if saved provider key isn't present
+                        apply_cfg = dict(cfg)
+                        if apply_cfg.get("provider") not in _available_providers():
+                            apply_cfg.pop("provider", None)
+                        sub_label = _apply_settings_locked(apply_cfg)
+                    else:
+                        sub_label = demo_label or "Live"
+                    payload = _build_state_payload_locked()
+                _update_emulator_subtitle(sub_label)
+                self._send_json(200, payload)
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+            return
+
+        self._send_json(404, {"error": "Not found"})
 
     def do_HEAD(self):
         # Some HTTP switches (and health checks) send HEAD instead of GET.
-        if self.path in ('/wakeup', '/status'):
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/wakeup", "/status", "/api/state"):
             self.send_response(200)
         else:
             self.send_response(404)
@@ -426,13 +869,18 @@ def _format_12h_hm(dt_obj):
 BERTEAU_BLUE = (30, 175, 255)
 BERTEAU_BLUE_LEADER = (12, 70, 115)
 
-def _get_corridor_colors(bus_entry):
+def _scale_color(r, g, b, pct):
+    """Scale an RGB color by percentage (e.g. 30..100%) to tame small-font LED blooming."""
+    s = max(0.20, min(1.0, float(pct) / 100.0))
+    return graphics.Color(int(round(r * s)), int(round(g * s)), int(round(b * s)))
+
+def _get_corridor_colors(bus_entry, text_pct=100):
     """Return (dot_color, eta_color, countdown_color, leader_color) framed around leaving for Berteau."""
     if bus_entry.get("past_origin"):
         # Already passed Berteau, cruising south to Lane Tech (same bright blue as Berteau stop)
         return (
             graphics.Color(*BERTEAU_BLUE),
-            graphics.Color(*BERTEAU_BLUE),
+            _scale_color(*BERTEAU_BLUE, text_pct),
             graphics.Color(0, 0, 0),
             graphics.Color(*BERTEAU_BLUE_LEADER),
         )
@@ -444,32 +892,32 @@ def _get_corridor_colors(bus_entry):
         # Ideal walk-out-the-door window (centered on 5-6 min) -> Bright Green
         return (
             graphics.Color(0, 255, 50),
-            graphics.Color(0, 255, 50),
-            graphics.Color(0, 255, 50),
+            _scale_color(0, 255, 50, text_pct),
+            _scale_color(0, 255, 50, text_pct),
             graphics.Color(0, 95, 25),
         )
     if 2 <= mins <= 3:
         # Tight / jog to stop -> Warm Orange/Amber
         return (
             graphics.Color(255, 135, 0),
-            graphics.Color(255, 145, 0),
-            graphics.Color(255, 135, 0),
+            _scale_color(255, 145, 0, text_pct),
+            _scale_color(255, 135, 0, text_pct),
             graphics.Color(100, 55, 0),
         )
     if mins <= 1:
         # At Berteau now / too late to leave house -> Red
         return (
             graphics.Color(255, 35, 35),
-            graphics.Color(255, 50, 50),
-            graphics.Color(255, 35, 35),
+            _scale_color(255, 50, 50, text_pct),
+            _scale_color(255, 35, 35, text_pct),
             graphics.Color(100, 15, 15),
         )
 
     # >= 8m away: Wait inside / heads-up -> Crisp White
     return (
         graphics.Color(225, 235, 255),
-        graphics.Color(235, 240, 255),
-        graphics.Color(180, 195, 225),
+        _scale_color(235, 240, 255, text_pct),
+        _scale_color(180, 195, 225, text_pct),
         graphics.Color(70, 75, 90),
     )
 
@@ -515,15 +963,17 @@ def _solve_non_overlapping_rows(ideal_ys, min_y=10, max_y=30, min_gap=7):
 
     return [int(round(y)) for y in ys]
 
-def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, include_past_eta=True):
+def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, include_past_eta=True, text_pct=None):
     """Draws the Western Ave North->South corridor (top -> Berteau midpoint -> Lane Tech bottom)."""
     f_sm = small_font if small_font is not None else font
     now_ts = now.timestamp()
+    if text_pct is None:
+        text_pct = text_brightness
 
     # 1. Top-Right Clock (baseline y=5 -> lit rows y=0..4 in hzeller BDF coords); top-left stays open for Western Ave
     h_str, m_str = _format_12h_hm(now)
-    c_clock = graphics.Color(255, 180, 0)
-    c_colon = c_clock if now.second % 2 == 0 else graphics.Color(55, 38, 0)
+    c_clock = _scale_color(255, 180, 0, text_pct)
+    c_colon = c_clock if now.second % 2 == 0 else _scale_color(55, 38, 0, text_pct)
     w_h = graphics.DrawText(canvas, f_sm, 0, -10, c_clock, h_str)  # Measure off-canvas
     w_col = graphics.DrawText(canvas, f_sm, 0, -10, c_colon, ":")
     w_m = _measure_bdf_text(f_sm, m_str)
@@ -559,13 +1009,13 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
 
     # 3. Diagnostic states if no buses
     if has_error:
-        graphics.DrawText(canvas, f_sm, 10, 18, graphics.Color(255, 40, 40), "ERR")
+        graphics.DrawText(canvas, f_sm, 10, 18, _scale_color(255, 40, 40, text_pct), "ERR")
         return
     if not fetch_done:
-        graphics.DrawText(canvas, f_sm, 10, 18, graphics.Color(110, 115, 130), "LOAD")
+        graphics.DrawText(canvas, f_sm, 10, 18, _scale_color(110, 115, 130, text_pct), "LOAD")
         return
     if not corridor_list:
-        graphics.DrawText(canvas, f_sm, 10, 18, graphics.Color(110, 115, 130), "NONE")
+        graphics.DrawText(canvas, f_sm, 10, 18, _scale_color(110, 115, 130, text_pct), "NONE")
         return
 
     def _compute_y_dot(b):
@@ -740,7 +1190,7 @@ def draw_corridor_tracker(canvas, now, corridor_list, has_error, fetch_done, inc
 
     # Draw single-pixel bus markers on Western Ave (x=0) and fixed-column ETA / right-aligned countdown text
     for y_dot, (_, b), y_base, (eta_str, cd_str) in zip(dot_ys, positioned, label_baselines, row_strings):
-        c_dot, c_eta, c_cd, _ = _get_corridor_colors(b)
+        c_dot, c_eta, c_cd, _ = _get_corridor_colors(b, text_pct=text_pct)
         canvas.SetPixel(0, y_dot, c_dot.red, c_dot.green, c_dot.blue)
 
         # Lane Tech ETA: 1-digit hour at x=10 (colon locked at x=14); 2-digit hour starts at x=6 (lit at 7..8)
@@ -859,11 +1309,20 @@ def draw_tracker(canvas):
         fetch_done = first_fetch_done
         mode = display_mode
         past_eta = show_past_eta
+        txt_pct = text_brightness
         sim_hm = demo_clock_hm if demo_mode is not None else None
 
     display_now = _get_demo_now(sim_hm) if sim_hm is not None else now
     if mode == "corridor":
-        draw_corridor_tracker(canvas, display_now, corridor_list, has_error, fetch_done, include_past_eta=past_eta)
+        draw_corridor_tracker(
+            canvas,
+            display_now,
+            corridor_list,
+            has_error,
+            fetch_done,
+            include_past_eta=past_eta,
+            text_pct=txt_pct,
+        )
     else:
         draw_classic_tracker(canvas, display_now, preds, has_error, fetch_done)
 
@@ -943,108 +1402,72 @@ def _step_auto_demo():
         first_fetch_done = True
 
 def _handle_emulator_key(ch):
-    """Keyboard handler for switching views, preview presets, and sleep state in the local window."""
-    global always_active, last_wakeup_time, demo_mode, demo_clock_hm, demo_diag_idx, predictions, corridor_buses, fetch_error, first_fetch_done, active_provider, display_mode, show_past_eta
+    """Keyboard handler for switching views, preview presets, brightness, and sleep in the local window."""
     key = ch.lower()
 
-    if key == "v":
-        with state_lock:
-            display_mode = "classic" if display_mode == "corridor" else "corridor"
-            cur_demo = demo_mode
-        label = "Demo" if cur_demo else f"Live ({active_provider.name.upper() if active_provider else 'NONE'})"
-        _update_emulator_subtitle(label)
-        return
-
-    if key == "b":
-        with state_lock:
-            show_past_eta = not show_past_eta
-            cur_demo = demo_mode
-        label = "Demo" if cur_demo else f"Live ({active_provider.name.upper() if active_provider else 'NONE'})"
-        _update_emulator_subtitle(label)
-        return
-
-    if key in DEMO_PRESETS:
-        spec_list, label, hm = DEMO_PRESETS[key]
-        sim_now_ts = _get_demo_now(hm).timestamp()
-        classic, corr = _build_demo_entries(spec_list, now_ts=sim_now_ts)
-        with state_lock:
-            always_active = True
-            demo_mode = "preset"
-            demo_clock_hm = hm
-            predictions = classic
-            corridor_buses = corr
-            fetch_error = False
-            first_fetch_done = True
-        _update_emulator_subtitle(label)
-    elif key == "6":
-        with state_lock:
-            always_active = True
-            demo_mode = "preset"
-            demo_clock_hm = (7, 34)
-            state_kind = demo_diag_idx % 3
-            demo_diag_idx += 1
-            predictions = []
-            corridor_buses = []
-            if state_kind == 0:
-                fetch_error = False
-                first_fetch_done = True
-                label = "Preset 6: NONE"
-            elif state_kind == 1:
-                fetch_error = False
-                first_fetch_done = False
-                label = "Preset 6: LOAD"
-            else:
-                fetch_error = True
-                first_fetch_done = True
-                label = "Preset 6: ERR"
-        _update_emulator_subtitle(label)
-    elif key == "a":
-        with state_lock:
-            always_active = True
-            demo_mode = "auto"
-        _step_auto_demo()
-        _update_emulator_subtitle("Demo: Auto Countdown")
-    elif key == "s":
-        with state_lock:
-            if is_active_hours():
-                always_active = False
-                last_wakeup_time = 0
-                _reset_state_locked()
-                sleeping = True
-            else:
-                always_active = True
-                if demo_mode is None and not (CTA_API_KEY and ROUTE and STOP_ID):
-                    demo_mode = "auto"
-                wakeup_event.set()
-                sleeping = False
-        if not sleeping and demo_mode == "auto":
-            _step_auto_demo()
-        _update_emulator_subtitle("Sleeping (Blank / curl :8080/wakeup)" if sleeping else "Awake")
-    elif key == "l":
-        if active_provider is not None and ROUTE and STOP_ID:
+    try:
+        if key == "v":
             with state_lock:
-                always_active = True
-                demo_mode = None
-                demo_clock_hm = None
-                _reset_state_locked()
-                wakeup_event.set()
-            _update_emulator_subtitle(f"Live ({active_provider.name.upper()}) Stop {STOP_ID}")
-        else:
-            print("Live mode unavailable: configure .env via ./setup.py first.")
-    elif key == "p":
-        if not (CTA_GTFS_API_KEY and CTA_API_KEY and ROUTE and STOP_ID):
-            print("Both CTA_GTFS_API_KEY and CTA_API_KEY are needed in .env to hot-swap providers.")
+                next_view = "classic" if display_mode == "corridor" else "corridor"
+                label = _apply_settings_locked({"display_mode": next_view})
+            _update_emulator_subtitle(label)
             return
-        with state_lock:
-            next_name = "bustime" if (active_provider and active_provider.name == "gtfs") else "gtfs"
-            active_provider = create_provider(next_name, CTA_GTFS_API_KEY, CTA_API_KEY)
-            always_active = True
-            demo_mode = None
-            demo_clock_hm = None
-            _reset_state_locked()
-            wakeup_event.set()
-        print(f"Switched live API provider to: {active_provider.name.upper()}")
-        _update_emulator_subtitle(f"Live ({active_provider.name.upper()}) Stop {STOP_ID}")
+
+        if key == "b":
+            with state_lock:
+                label = _apply_settings_locked({"show_past_eta": not show_past_eta})
+            _update_emulator_subtitle(label)
+            return
+
+        if key in ("-", "_"):
+            with state_lock:
+                label = _apply_settings_locked({"brightness": panel_brightness - 5})
+                cur_b = panel_brightness
+            _update_emulator_subtitle(f"{label} ({cur_b}%)")
+            return
+
+        if key in ("=", "+"):
+            with state_lock:
+                label = _apply_settings_locked({"brightness": panel_brightness + 5})
+                cur_b = panel_brightness
+            _update_emulator_subtitle(f"{label} ({cur_b}%)")
+            return
+
+        if key in DEMO_PRESETS:
+            with state_lock:
+                label, _ = _apply_action_locked("preset", {"preset": key})
+            _update_emulator_subtitle(label)
+        elif key == "6":
+            with state_lock:
+                label, _ = _apply_action_locked("diag_cycle")
+            _update_emulator_subtitle(label)
+        elif key == "a":
+            with state_lock:
+                label, need_step = _apply_action_locked("auto")
+            if need_step:
+                _step_auto_demo()
+            _update_emulator_subtitle(label)
+        elif key == "s":
+            with state_lock:
+                label, need_step = _apply_action_locked("toggle_sleep")
+            if need_step:
+                _step_auto_demo()
+            _update_emulator_subtitle(label)
+        elif key == "l":
+            with state_lock:
+                label, _ = _apply_action_locked("live")
+            _update_emulator_subtitle(label)
+        elif key == "p":
+            if not (CTA_GTFS_API_KEY and CTA_API_KEY and ROUTE and STOP_ID):
+                print("Both CTA_GTFS_API_KEY and CTA_API_KEY are needed in .env to hot-swap providers.")
+                return
+            with state_lock:
+                next_name = "bustime" if (active_provider and active_provider.name == "gtfs") else "gtfs"
+                _apply_settings_locked({"provider": next_name})
+                label, _ = _apply_action_locked("live")
+            _update_emulator_subtitle(label)
+    except ValueError as e:
+        print(e)
 
 def _run_api_comparison(interval_sec=0):
     """Queries both GTFS-Realtime and Legacy BusTime side-by-side to validate live parity."""
@@ -1082,8 +1505,8 @@ def _parse_args(argv=None):
     parser.add_argument(
         "--provider",
         choices=("auto", "gtfs", "bustime"),
-        default=CTA_API_PROVIDER.lower() if CTA_API_PROVIDER.lower() in ("auto", "gtfs", "bustime") else "auto",
-        help="Transit API provider: 'gtfs' (TripUpdates.pb), 'bustime' (legacy v2), or 'auto' (default)",
+        default=None,
+        help="Transit API provider: 'gtfs' (TripUpdates.pb), 'bustime' (legacy v2), or 'auto'",
     )
     parser.add_argument(
         "--compare-apis",
@@ -1100,14 +1523,26 @@ def _parse_args(argv=None):
     parser.add_argument(
         "--view",
         choices=("corridor", "classic"),
-        default=display_mode,
+        default=None,
         help="Display layout: 'corridor' (Western Ave Berteau->Lane Tech map) or 'classic' (runner)",
+    )
+    parser.add_argument(
+        "--brightness",
+        type=int,
+        default=None,
+        help="LED matrix panel PWM brightness 5-100 (default: 45 or saved config)",
+    )
+    parser.add_argument(
+        "--text-brightness",
+        type=int,
+        default=None,
+        help="Corridor 3x5 text brightness 30-100 to prevent blooming (default: 75 or saved config)",
     )
     parser.add_argument(
         "--show-past-eta",
         dest="show_past_eta",
         action="store_true",
-        default=show_past_eta,
+        default=None,
         help="In corridor view, show Lane Tech ETA text after a bus passes Berteau (default)",
     )
     parser.add_argument(
@@ -1173,18 +1608,44 @@ def _resolve_small_font_path():
     return candidates[1]
 
 def main():
-    global font, small_font, always_active, demo_mode, fetch_error, first_fetch_done, active_provider, display_mode, show_past_eta
+    global font, small_font, always_active, demo_mode, demo_label, fetch_error, first_fetch_done
+    global active_provider, display_mode, show_past_eta, panel_brightness, text_brightness
 
     args = _parse_args()
-    display_mode = args.view
-    show_past_eta = args.show_past_eta
+
+    # Load saved user settings (~/.config/cta-tracker/cta-tracker.json) before applying explicit CLI flags
+    user_cfg, cfg_exists = load_user_config()
+    if cfg_exists:
+        if "brightness" in user_cfg:
+            panel_brightness = user_cfg["brightness"]
+        if "text_brightness" in user_cfg:
+            text_brightness = user_cfg["text_brightness"]
+        if "display_mode" in user_cfg:
+            display_mode = user_cfg["display_mode"]
+        if "show_past_eta" in user_cfg:
+            show_past_eta = user_cfg["show_past_eta"]
+
+    if args.view is not None:
+        display_mode = args.view
+    if args.show_past_eta is not None:
+        show_past_eta = args.show_past_eta
+    if args.brightness is not None:
+        panel_brightness = max(5, min(100, args.brightness))
+    if args.text_brightness is not None:
+        text_brightness = max(30, min(100, args.text_brightness))
 
     if args.compare_apis:
         _run_api_comparison(interval_sec=args.compare_watch)
         return
 
+    env_prov = CTA_API_PROVIDER.lower() if CTA_API_PROVIDER.lower() in ("auto", "gtfs", "bustime") else "auto"
+    saved_prov = user_cfg.get("provider") if cfg_exists else None
+    if saved_prov in ("gtfs", "bustime") and saved_prov not in _available_providers():
+        saved_prov = None
+    selected_provider = args.provider or saved_prov or env_prov
+
     try:
-        active_provider = create_provider(args.provider, CTA_GTFS_API_KEY, CTA_API_KEY)
+        active_provider = create_provider(selected_provider, CTA_GTFS_API_KEY, CTA_API_KEY)
     except ValueError as e:
         print(f"Error: {e}")
         sys.exit(1)
@@ -1203,20 +1664,13 @@ def main():
 
         if args.demo or not has_credentials:
             demo_mode = "auto"
+            demo_label = "Auto Demo"
             _step_auto_demo()
             _update_emulator_subtitle("Demo: Auto Countdown")
             if not has_credentials and not args.demo:
                 print("No .env credentials found — starting emulator in Demo mode.")
         else:
             _update_emulator_subtitle(f"Live ({active_provider.name.upper()}) Stop {STOP_ID}")
-
-    # Start background threads (skip if just exporting a one-shot screenshot in demo mode)
-    if not (args.screenshot and demo_mode is not None):
-        http_thread = threading.Thread(target=run_http_server, daemon=True)
-        http_thread.start()
-
-        poll_thread = threading.Thread(target=fetch_cta_data, daemon=True)
-        poll_thread.start()
 
     # --- Matrix Hardware / Emulator Configuration ---
     options = RGBMatrixOptions()
@@ -1226,7 +1680,21 @@ def main():
     options.parallel = 1
     options.hardware_mapping = 'adafruit-hat'
     options.gpio_slowdown = 4
-    options.brightness = 75
+    options.brightness = panel_brightness
+
+    # On Pi hardware running as root, drop privileges to the real Pi user (not 'daemon')
+    # so the web UI can persist settings to ~/.config/cta-tracker/cta-tracker.json.
+    manual_drop_ugid = None
+    if not EMULATOR_MODE and hasattr(os, "geteuid") and os.geteuid() == 0:
+        target_user, target_group, target_uid, target_gid, _ = _resolve_runtime_user()
+        if target_user and target_uid and target_uid != 0:
+            if hasattr(options, "drop_priv_user") and hasattr(options, "drop_priv_group"):
+                options.drop_priv_user = target_user
+                if target_group:
+                    options.drop_priv_group = target_group
+            elif hasattr(options, "drop_privileges"):
+                options.drop_privileges = False
+                manual_drop_ugid = (target_uid, target_gid)
 
     if EMULATOR_MODE:
         options.emulator_scale = args.scale
@@ -1250,6 +1718,23 @@ def main():
     except Exception as e:
         print(f"Failed to initialize RGB Matrix: {e}")
         sys.exit(1)
+
+    if manual_drop_ugid is not None:
+        uid, gid = manual_drop_ugid
+        try:
+            if gid is not None:
+                os.setgid(gid)
+            os.setuid(uid)
+        except OSError as e:
+            print(f"Warning: could not drop privileges to uid={uid}: {e}")
+
+    # Start background threads AFTER matrix init / privilege drop so HTTP server runs unprivileged
+    if not (args.screenshot and demo_mode is not None):
+        http_thread = threading.Thread(target=run_http_server, daemon=True)
+        http_thread.start()
+
+        poll_thread = threading.Thread(target=fetch_cta_data, daemon=True)
+        poll_thread.start()
 
     canvas = matrix.CreateFrameCanvas()
     width = matrix.width
@@ -1277,17 +1762,25 @@ def main():
         print(f"Saved LED matrix preview screenshot to {args.screenshot}")
         return
 
+    http_port = int(os.environ.get("HTTP_PORT", 8080))
     if EMULATOR_MODE:
         prov_tag = active_provider.name.upper() if active_provider else "NONE"
         mode_desc = "Demo mode" if demo_mode else f"CTA Stop {STOP_ID} (Route {ROUTE}, API: {prov_tag})"
-        print(f"LED Matrix Emulator active ({width}x{height}, view={display_mode}) — {mode_desc}.")
-        print("Window controls: [V] View | [B] Past-Berteau ETA | [1-5] Presets | [6] NONE/LOAD/ERR | [A] Auto | [L] Live | [P] API | [S] Sleep | [Q/Esc] Quit")
+        print(f"LED Matrix Emulator active ({width}x{height}, view={display_mode}, brightness={panel_brightness}%, text={text_brightness}%) — {mode_desc}.")
+        print(f"Web Control UI: http://localhost:{http_port}/  (config: {get_config_path()})")
+        print("Window controls: [V] View | [B] Past-Berteau ETA | [-/+] Brightness | [1-5] Presets | [6] Diag | [A] Auto | [L] Live | [P] API | [S] Sleep | [Q/Esc] Quit")
     else:
-        print(f"Matrix active ({width}x{height}, view={display_mode}). Tracking CTA Stop {STOP_ID} via {active_provider.name.upper()} API. Press Ctrl+C to exit.")
+        print(f"Matrix active ({width}x{height}, view={display_mode}, brightness={panel_brightness}%, text={text_brightness}%). Tracking CTA Stop {STOP_ID} via {active_provider.name.upper()} API.")
+        print(f"Web Control UI: http://0.0.0.0:{http_port}/  (config: {get_config_path()})")
 
     try:
         while True:
-            if EMULATOR_MODE and demo_mode == "auto":
+            with state_lock:
+                target_bright = panel_brightness
+                in_auto = (demo_mode == "auto")
+            if matrix.brightness != target_bright:
+                matrix.brightness = target_bright
+            if in_auto:
                 _step_auto_demo()
             draw_tracker(canvas)
             canvas = matrix.SwapOnVSync(canvas)

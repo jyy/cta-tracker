@@ -49,6 +49,12 @@ By default (`CTA_API_PROVIDER=auto`), the tracker uses `gtfs` when `CTA_GTFS_API
 ./cta_tracker.py --compare-apis --compare-watch 15
 ```
 
+## Web Control UI & Config Persistence
+The built-in HTTP server (port `8080`, configurable via `HTTP_PORT`) serves a mobile-friendly web dashboard at `http://<YOUR_PI_IP_ADDRESS>:8080/` (or `http://localhost:8080/` in emulator mode):
+- **Live Brightness & Bloom Control:** Adjust hardware LED **Panel Brightness** (`5–100%`) and **Small Font Text Brightness** (`30–100%`, dimming `3×5` clock/ETAs independently of bus dots and leaders) in real time without restarting.
+- **Full Live & Demo Controls:** Switch between `Corridor` / `Classic` views, toggle `Past-Berteau ETA`, switch `GTFS-RT` / `BusTime` providers, trigger Presets `1`–`5`, `Auto Demo`, diagnostics (`NONE` / `LOAD` / `ERR`), and `Wake` / `Sleep`.
+- **Config Persistence:** Click **Save Config** to atomically persist your preferred brightness, view, past-Berteau ETA, and provider to `~/.config/cta-tracker/cta-tracker.json` (override path via `CTA_CONFIG_PATH`). On Raspberry Pi, root privileges are dropped to the normal user after GPIO init so the file stays cleanly owned and writable by you.
+
 ## Homebridge Motion Sensor Integration
 You can optionally configure the matrix to wake up automatically when motion is detected using Homebridge. The script runs a lightweight HTTP server on port `8080` (or `HTTP_PORT` via `.env`) with a `/wakeup` endpoint. Hitting this endpoint instantly powers on the matrix and begins fetching live data for 10 minutes.
 
@@ -90,6 +96,7 @@ You can preview the LED matrix locally in a desktop window without Raspberry Pi 
 ### Emulator Window Keyboard Controls
 - **`V`:** Toggle live between **Western Ave Corridor** view and **Classic Runner** view
 - **`B`:** Toggle whether buses already past Berteau show their Lane Tech ETA text or appear as silent moving dots (default: show ETA)
+- **`-` / `+`:** Decrease / increase panel brightness by 5% live
 - **`1`–`5`:** Jump to arrival presets (ideal `6m` leave window + en-route bus, bunched `5m` & `7m` buses, `2m` hurry, `DUE` at Berteau, `10m` & `18m` wait inside)
 - **`6`:** Cycle diagnostic states (`NONE` → `LOAD` → `ERR`)
 - **`A`:** Auto-cycle countdown (`16m` → `DUE`) to preview color and animation speed transitions
