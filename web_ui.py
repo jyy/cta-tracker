@@ -514,7 +514,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       <div class="slider-header">
         <div>
           <div class="slider-label">Panel Brightness</div>
-          <div class="slider-hint">Hardware LED PWM duty cycle (live)</div>
+          <div class="slider-hint">Total hardware LED PWM brightness — bus dots always stay at 100% of total</div>
         </div>
         <div class="slider-val" id="brightVal">45%</div>
       </div>
@@ -530,8 +530,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     <div class="slider-group">
       <div class="slider-header">
         <div>
-          <div class="slider-label">Small Font Text Brightness</div>
-          <div class="slider-hint">Dims 3×5 clock, ETAs &amp; lead lines relatively while keeping bus dots crisp</div>
+          <div class="slider-label">ETA &amp; Minutes Brightness</div>
+          <div class="slider-hint">Relative to panel brightness — dims 3×5 clock, ETA &amp; minutes to tame bloom</div>
         </div>
         <div class="slider-val" id="textBrightVal">75%</div>
       </div>
@@ -541,6 +541,40 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         <button type="button" class="chip" data-text="65">65%</button>
         <button type="button" class="chip" data-text="80">80%</button>
         <button type="button" class="chip" data-text="100">100%</button>
+      </div>
+    </div>
+
+    <div class="slider-group">
+      <div class="slider-header">
+        <div>
+          <div class="slider-label">Lead Line Brightness</div>
+          <div class="slider-hint">Relative to panel brightness — dims lead lines while keeping bus dots bright</div>
+        </div>
+        <div class="slider-val" id="leaderBrightVal">35%</div>
+      </div>
+      <input id="leaderBrightSlider" type="range" min="10" max="100" step="1" value="35">
+      <div class="quick-row" id="leaderChips">
+        <button type="button" class="chip" data-leader="20">20%</button>
+        <button type="button" class="chip" data-leader="35">35%</button>
+        <button type="button" class="chip" data-leader="50">50%</button>
+        <button type="button" class="chip" data-leader="75">75%</button>
+      </div>
+    </div>
+
+    <div class="slider-group">
+      <div class="slider-header">
+        <div>
+          <div class="slider-label">Corridor Line Brightness</div>
+          <div class="slider-hint">Relative to panel brightness — dims Western Ave road line (0% = off)</div>
+        </div>
+        <div class="slider-val" id="corridorBrightVal">25%</div>
+      </div>
+      <input id="corridorBrightSlider" type="range" min="0" max="100" step="1" value="25">
+      <div class="quick-row" id="corridorChips">
+        <button type="button" class="chip" data-corridor="0">0%</button>
+        <button type="button" class="chip" data-corridor="15">15%</button>
+        <button type="button" class="chip" data-corridor="25">25%</button>
+        <button type="button" class="chip" data-corridor="50">50%</button>
       </div>
     </div>
   </section>
@@ -780,7 +814,9 @@ function sendBrightnessDebounced() {
     try {
       await postJson("/api/settings", {
         brightness: parseInt($("brightSlider").value, 10),
-        text_brightness: parseInt($("textBrightSlider").value, 10)
+        text_brightness: parseInt($("textBrightSlider").value, 10),
+        leader_brightness: parseInt($("leaderBrightSlider").value, 10),
+        corridor_brightness: parseInt($("corridorBrightSlider").value, 10)
       });
     } catch (e) {
       console.error(e);
@@ -808,6 +844,8 @@ function isDirty(s) {
   return (
     c.brightness !== s.brightness ||
     c.text_brightness !== s.text_brightness ||
+    (c.leader_brightness !== undefined ? c.leader_brightness : 35) !== s.leader_brightness ||
+    (c.corridor_brightness !== undefined ? c.corridor_brightness : 25) !== s.corridor_brightness ||
     c.display_mode !== s.display_mode ||
     Boolean(c.show_past_eta) !== Boolean(s.show_past_eta) ||
     Boolean(c.use_gps) !== Boolean(s.use_gps) ||
@@ -867,15 +905,25 @@ function applyState(s) {
   if (!draggingSlider) {
     $("brightSlider").value = s.brightness;
     $("textBrightSlider").value = s.text_brightness;
+    if (s.leader_brightness !== undefined) $("leaderBrightSlider").value = s.leader_brightness;
+    if (s.corridor_brightness !== undefined) $("corridorBrightSlider").value = s.corridor_brightness;
   }
   $("brightVal").textContent = `${$("brightSlider").value}%`;
   $("textBrightVal").textContent = `${$("textBrightSlider").value}%`;
+  $("leaderBrightVal").textContent = `${$("leaderBrightSlider").value}%`;
+  $("corridorBrightVal").textContent = `${$("corridorBrightSlider").value}%`;
 
   document.querySelectorAll("#brightChips .chip").forEach((el) => {
     el.classList.toggle("active", parseInt(el.dataset.bright, 10) === s.brightness);
   });
   document.querySelectorAll("#textChips .chip").forEach((el) => {
     el.classList.toggle("active", parseInt(el.dataset.text, 10) === s.text_brightness);
+  });
+  document.querySelectorAll("#leaderChips .chip").forEach((el) => {
+    el.classList.toggle("active", parseInt(el.dataset.leader, 10) === s.leader_brightness);
+  });
+  document.querySelectorAll("#corridorChips .chip").forEach((el) => {
+    el.classList.toggle("active", parseInt(el.dataset.corridor, 10) === s.corridor_brightness);
   });
 
   $("viewCorridor").classList.toggle("active", s.display_mode === "corridor");
@@ -1062,11 +1110,39 @@ $("textBrightSlider").addEventListener("change", () => {
   sendBrightnessDebounced();
 });
 
+$("leaderBrightSlider").addEventListener("pointerdown", () => { draggingSlider = true; });
+$("leaderBrightSlider").addEventListener("pointerup", () => { draggingSlider = false; });
+$("leaderBrightSlider").addEventListener("input", () => {
+  $("leaderBrightVal").textContent = `${$("leaderBrightSlider").value}%`;
+  sendBrightnessDebounced();
+});
+$("leaderBrightSlider").addEventListener("change", () => {
+  draggingSlider = false;
+  sendBrightnessDebounced();
+});
+
+$("corridorBrightSlider").addEventListener("pointerdown", () => { draggingSlider = true; });
+$("corridorBrightSlider").addEventListener("pointerup", () => { draggingSlider = false; });
+$("corridorBrightSlider").addEventListener("input", () => {
+  $("corridorBrightVal").textContent = `${$("corridorBrightSlider").value}%`;
+  sendBrightnessDebounced();
+});
+$("corridorBrightSlider").addEventListener("change", () => {
+  draggingSlider = false;
+  sendBrightnessDebounced();
+});
+
 document.querySelectorAll("#brightChips .chip").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { brightness: parseInt(el.dataset.bright, 10) }));
 });
 document.querySelectorAll("#textChips .chip").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { text_brightness: parseInt(el.dataset.text, 10) }));
+});
+document.querySelectorAll("#leaderChips .chip").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/settings", { leader_brightness: parseInt(el.dataset.leader, 10) }));
+});
+document.querySelectorAll("#corridorChips .chip").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/settings", { corridor_brightness: parseInt(el.dataset.corridor, 10) }));
 });
 document.querySelectorAll("[data-view]").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { display_mode: el.dataset.view }));
