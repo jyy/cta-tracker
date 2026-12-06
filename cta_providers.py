@@ -134,6 +134,7 @@ def parse_gtfs_trip_updates(
     stop_id: str,
     now_ts: float | None = None,
     dest_stop_id: str | None = None,
+    max_origin_minutes: int = 60,
 ) -> list[BusPrediction]:
     """Decode GTFS-Realtime ``TripUpdates.pb`` bytes and extract arrivals for ``(route, stop_id)``.
 
@@ -184,17 +185,22 @@ def parse_gtfs_trip_updates(
             if trip_span is None or not stu_spans:
                 continue
 
-            # TripDescriptor: 1=trip_id, 4=schedule_relationship, 5=route_id
+            # TripDescriptor: 1=trip_id, 4=schedule_relationship, 5=route_id, 7=modified_trip
             route_id = ""
             trip_id = ""
+            mod_trip_id = ""
             trip_sched_rel = 0
             for trf, trw, trv in _iter_pb_fields(pb_bytes, *trip_span):
                 if trf == 1 and trw == 2:
-                    trip_id = pb_bytes[trv[0] : trv[1]].decode("utf-8", "replace")
+                    trip_id = pb_bytes[trv[0] : trv[1]].decode("utf-8", "replace").strip()
                 elif trf == 4 and trw == 0:
                     trip_sched_rel = trv
                 elif trf == 5 and trw == 2:
                     route_id = pb_bytes[trv[0] : trv[1]].decode("utf-8", "replace")
+                elif trf == 7 and trw == 2:
+                    for mf, mw, mv in _iter_pb_fields(pb_bytes, *trv):
+                        if mf == 2 and mw == 2:
+                            mod_trip_id = pb_bytes[mv[0] : mv[1]].decode("utf-8", "replace").strip()
 
             if route_id.strip().upper() != target_route:
                 continue
@@ -206,6 +212,11 @@ def parse_gtfs_trip_updates(
                 for vf, vw, vv in _iter_pb_fields(pb_bytes, *vehicle_span):
                     if vf == 1 and vw == 2:
                         vehicle_id = pb_bytes[vv[0] : vv[1]].decode("utf-8", "replace").strip()
+
+            # CTA emits unassigned static detour templates (modified_trip only, no vehicle_id or trip_id)
+            # hours in advance; skip those unlinked placeholders so only real/active trips appear.
+            if not vehicle_id and not trip_id and mod_trip_id:
+                continue
 
             origin_epoch = None
             dest_epoch = None
@@ -242,8 +253,9 @@ def parse_gtfs_trip_updates(
                 if target_dest and stu_stop_id == target_dest and dest_epoch is None:
                     dest_epoch = pred_epoch
 
-            uid = vehicle_id or trip_id or entity_id
-            if origin_epoch is not None and (origin_epoch - ref_ts) >= -30:
+            uid = vehicle_id or trip_id or mod_trip_id or entity_id
+            max_origin_sec = max(60, int(max_origin_minutes) * 60)
+            if origin_epoch is not None and -30 <= (origin_epoch - ref_ts) <= max_origin_sec:
                 delta_sec = origin_epoch - ref_ts
                 mins = max(0, int(delta_sec // 60))
                 formatted = "DUE" if mins == 0 else f"{mins}m"
