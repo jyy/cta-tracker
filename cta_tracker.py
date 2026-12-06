@@ -78,12 +78,24 @@ VALID_BUS_DOT_EFFECTS = ("solid", "pulse", "flash")
 DEFAULT_COLORS = {
     "clock": "#ffb400",
     "berteau": "#1eafff",
-    "past_bus": "#1eafff",
+    "past_leader": "#1eafff",
+    "leader_wait": "#e1ebff",
+    "leader_leave": "#00ff32",
+    "leader_hurry": "#ff8700",
+    "leader_now": "#ff2323",
+}
+_LEGACY_DIM_COLOR_DEFAULTS = {
     "past_leader": "#0c4673",
     "leader_wait": "#464b5a",
     "leader_leave": "#005f19",
     "leader_hurry": "#643700",
     "leader_now": "#640f0f",
+}
+LEADER_DIM_FACTOR = 0.48  # Lead line brightness relative to text_pct (~36% of base at 75% text brightness)
+DEFAULT_THRESHOLDS = {
+    "now_max": 1,     # <= 1m -> Now (Red)
+    "hurry_max": 3,   # 2..3m -> Hurry (Orange)
+    "leave_max": 7,   # 4..7m -> Leave (Green); >= 8m -> Wait (White)
 }
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -93,14 +105,33 @@ def _hex_to_rgb(hex_str, fallback=(255, 255, 255)):
         return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
     return fallback
 
-def _normalize_colors(raw_colors):
+def _normalize_colors(raw_colors, migrate_legacy=False):
     out = dict(DEFAULT_COLORS)
     if isinstance(raw_colors, dict):
         for k in DEFAULT_COLORS:
             val = raw_colors.get(k)
             if isinstance(val, str) and _HEX_COLOR_RE.match(val.strip()):
-                out[k] = val.strip().lower()
+                norm = val.strip().lower()
+                if migrate_legacy and _LEGACY_DIM_COLOR_DEFAULTS.get(k) == norm:
+                    out[k] = DEFAULT_COLORS[k]
+                else:
+                    out[k] = norm
     return out
+
+def _normalize_thresholds(raw, base=None):
+    """Validate and enforce strictly increasing non-overlapping minute boundaries (0 <= now < hurry < leave <= 30)."""
+    cur = dict(base if base is not None else DEFAULT_THRESHOLDS)
+    if isinstance(raw, dict):
+        for k in ("now_max", "hurry_max", "leave_max"):
+            if k in raw and raw[k] is not None:
+                try:
+                    cur[k] = int(raw[k])
+                except (TypeError, ValueError):
+                    pass
+    n = max(0, min(28, int(cur["now_max"])))
+    h = max(n + 1, min(29, int(cur["hurry_max"])))
+    l = max(h + 1, min(30, int(cur["leave_max"])))
+    return {"now_max": n, "hurry_max": h, "leave_max": l}
 
 # Global state for predictions (guarded by state_lock)
 state_lock = threading.Lock()
@@ -128,6 +159,7 @@ panel_brightness = DEFAULT_BRIGHTNESS
 text_brightness = DEFAULT_TEXT_BRIGHTNESS
 bus_dot_effect = DEFAULT_BUS_DOT_EFFECT
 color_config = dict(DEFAULT_COLORS)
+threshold_config = dict(DEFAULT_THRESHOLDS)
 saved_config = {}
 config_file_exists = False
 
@@ -198,7 +230,7 @@ def get_config_path():
     _, _, _, _, home_dir = _resolve_runtime_user()
     return os.path.join(home_dir, ".config", "cta-tracker", "cta-tracker.json")
 
-def _normalize_config(raw):
+def _normalize_config(raw, migrate_legacy=False):
     """Validate and clamp a loaded config dict into safe persisted fields."""
     cfg = {}
     if not isinstance(raw, dict):
@@ -222,7 +254,9 @@ def _normalize_config(raw):
     if raw.get("bus_dot_effect") in VALID_BUS_DOT_EFFECTS:
         cfg["bus_dot_effect"] = raw["bus_dot_effect"]
     if isinstance(raw.get("colors"), dict):
-        cfg["colors"] = _normalize_colors(raw["colors"])
+        cfg["colors"] = _normalize_colors(raw["colors"], migrate_legacy=migrate_legacy)
+    if isinstance(raw.get("thresholds"), dict):
+        cfg["thresholds"] = _normalize_thresholds(raw["thresholds"])
     if raw.get("provider") in ("auto", "gtfs", "bustime"):
         cfg["provider"] = raw["provider"]
     return cfg
@@ -238,7 +272,7 @@ def load_user_config():
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        norm = _normalize_config(data)
+        norm = _normalize_config(data, migrate_legacy=True)
         saved_config = dict(norm)
         config_file_exists = True
         return norm, True
@@ -577,6 +611,7 @@ def _current_persisted_dict_locked():
         "use_gps": bool(use_gps),
         "bus_dot_effect": bus_dot_effect,
         "colors": dict(color_config),
+        "thresholds": dict(threshold_config),
         "provider": active_provider.name if active_provider else "auto",
     }
 
@@ -621,6 +656,8 @@ def _build_state_payload_locked():
         "bus_dot_effect": bus_dot_effect,
         "colors": dict(color_config),
         "default_colors": dict(DEFAULT_COLORS),
+        "thresholds": dict(threshold_config),
+        "default_thresholds": dict(DEFAULT_THRESHOLDS),
         "brightness": int(panel_brightness),
         "text_brightness": int(text_brightness),
         "demo_mode": demo_mode,
@@ -639,7 +676,7 @@ def _build_state_payload_locked():
 
 def _apply_settings_locked(data):
     """Apply live settings updates under state_lock. Returns optional subtitle update string."""
-    global panel_brightness, text_brightness, display_mode, show_past_eta, use_gps, bus_dot_effect, color_config, active_provider
+    global panel_brightness, text_brightness, display_mode, show_past_eta, use_gps, bus_dot_effect, color_config, threshold_config, active_provider
     global demo_mode, demo_clock_hm, demo_active_preset, demo_diag_state, demo_label, force_sleep, last_wakeup_time
 
     if "brightness" in data and data["brightness"] is not None:
@@ -660,6 +697,10 @@ def _apply_settings_locked(data):
         color_config = merged
     if data.get("reset_colors"):
         color_config = dict(DEFAULT_COLORS)
+    if isinstance(data.get("thresholds"), dict):
+        threshold_config = _normalize_thresholds(data["thresholds"], base=threshold_config)
+    if data.get("reset_thresholds"):
+        threshold_config = dict(DEFAULT_THRESHOLDS)
     if "use_gps" in data and isinstance(data["use_gps"], bool):
         if use_gps != data["use_gps"]:
             use_gps = data["use_gps"]
@@ -1076,6 +1117,12 @@ def _scale_color(r, g, b, pct, gfx=None):
     s = max(0.20, min(1.0, float(pct) / 100.0))
     return g_mod.Color(int(round(r * s)), int(round(g * s)), int(round(b * s)))
 
+def _dim_leader_color(r, g, b, text_pct, gfx=None):
+    """Dim a bus base color for its H-V-H lead line, scaling relatively with text_pct."""
+    g_mod = gfx if gfx is not None else graphics
+    s = max(0.10, min(0.60, (float(text_pct) / 100.0) * LEADER_DIM_FACTOR))
+    return g_mod.Color(int(round(r * s)), int(round(g * s)), int(round(b * s)))
+
 def _bus_dot_scale(effect, now_ts):
     """Return brightness multiplier (0..1) for bus dots based on selected dot effect."""
     if effect == "pulse":
@@ -1084,59 +1131,47 @@ def _bus_dot_scale(effect, now_ts):
         return 1.0 if (now_ts % 1.0) < 0.6 else 0.12
     return 1.0
 
-def _get_corridor_colors(bus_entry, text_pct=100, gfx=None, colors=None):
-    """Return (dot_color, eta_color, countdown_color, leader_color) framed around leaving for Berteau."""
+def _get_corridor_colors(bus_entry, text_pct=100, gfx=None, colors=None, thresholds=None):
+    """Return (dot_color, eta_color, countdown_color, leader_color) from each zone's configured color.
+
+    Bus dot uses the full chosen color (modulated by dot_effect & hardware panel brightness);
+    Lane Tech ETA and Minutes to Berteau scale by text_pct; lead line dims relatively below text.
+    """
     g = gfx if gfx is not None else graphics
     cfg = colors if colors is not None else color_config
+    thr = thresholds if thresholds is not None else threshold_config
+    now_max = int(thr.get("now_max", DEFAULT_THRESHOLDS["now_max"]))
+    hurry_max = int(thr.get("hurry_max", DEFAULT_THRESHOLDS["hurry_max"]))
+    leave_max = int(thr.get("leave_max", DEFAULT_THRESHOLDS["leave_max"]))
+
     if bus_entry.get("past_origin"):
         # Already passed Berteau, cruising south to Lane Tech
-        pb_rgb = _hex_to_rgb(cfg.get("past_bus"), BERTEAU_BLUE)
-        pl_rgb = _hex_to_rgb(cfg.get("past_leader"), BERTEAU_BLUE_LEADER)
+        base_rgb = _hex_to_rgb(cfg.get("past_leader"), BERTEAU_BLUE)
         return (
-            g.Color(*pb_rgb),
-            _scale_color(*pb_rgb, text_pct, gfx=g),
+            g.Color(*base_rgb),
+            _scale_color(*base_rgb, text_pct, gfx=g),
             g.Color(0, 0, 0),
-            g.Color(*pl_rgb),
+            _dim_leader_color(*base_rgb, text_pct, gfx=g),
         )
 
     pred_str = bus_entry.get("text", "")
     mins = 0 if pred_str == "DUE" else (int(pred_str[:-1]) if pred_str.endswith("m") and pred_str[:-1].isdigit() else 99)
 
-    if 4 <= mins <= 7:
-        # Ideal walk-out-the-door window (centered on 5-6 min) -> Bright Green
-        ldr = _hex_to_rgb(cfg.get("leader_leave"), (0, 95, 25))
-        return (
-            g.Color(0, 255, 50),
-            _scale_color(0, 255, 50, text_pct, gfx=g),
-            _scale_color(0, 255, 50, text_pct, gfx=g),
-            g.Color(*ldr),
-        )
-    if 2 <= mins <= 3:
-        # Tight / jog to stop -> Warm Orange/Amber
-        ldr = _hex_to_rgb(cfg.get("leader_hurry"), (100, 55, 0))
-        return (
-            g.Color(255, 135, 0),
-            _scale_color(255, 145, 0, text_pct, gfx=g),
-            _scale_color(255, 135, 0, text_pct, gfx=g),
-            g.Color(*ldr),
-        )
-    if mins <= 1:
-        # At Berteau now / too late to leave house -> Red
-        ldr = _hex_to_rgb(cfg.get("leader_now"), (100, 15, 15))
-        return (
-            g.Color(255, 35, 35),
-            _scale_color(255, 50, 50, text_pct, gfx=g),
-            _scale_color(255, 35, 35, text_pct, gfx=g),
-            g.Color(*ldr),
-        )
+    if mins <= now_max:
+        base_rgb = _hex_to_rgb(cfg.get("leader_now"), (255, 35, 35))
+    elif mins <= hurry_max:
+        base_rgb = _hex_to_rgb(cfg.get("leader_hurry"), (255, 135, 0))
+    elif mins <= leave_max:
+        base_rgb = _hex_to_rgb(cfg.get("leader_leave"), (0, 255, 50))
+    else:
+        base_rgb = _hex_to_rgb(cfg.get("leader_wait"), (225, 235, 255))
 
-    # >= 8m away: Wait inside / heads-up -> Crisp White
-    ldr = _hex_to_rgb(cfg.get("leader_wait"), (70, 75, 90))
+    c_text = _scale_color(*base_rgb, text_pct, gfx=g)
     return (
-        g.Color(225, 235, 255),
-        _scale_color(235, 240, 255, text_pct, gfx=g),
-        _scale_color(180, 195, 225, text_pct, gfx=g),
-        g.Color(*ldr),
+        g.Color(*base_rgb),
+        c_text,
+        c_text,
+        _dim_leader_color(*base_rgb, text_pct, gfx=g),
     )
 
 def _solve_non_overlapping_rows(ideal_ys, min_y=10, max_y=30, min_gap=7):
@@ -1193,6 +1228,7 @@ def draw_corridor_tracker(
     gfx=None,
     f_sm_arg=None,
     colors=None,
+    thresholds=None,
     dot_effect=None,
     anim_ts=None,
 ):
@@ -1205,6 +1241,7 @@ def draw_corridor_tracker(
     if use_gps_pos is None:
         use_gps_pos = use_gps
     cfg_colors = colors if colors is not None else color_config
+    cfg_thr = thresholds if thresholds is not None else threshold_config
     eff_mode = dot_effect if dot_effect is not None else bus_dot_effect
     dot_scale = _bus_dot_scale(eff_mode, time.time() if anim_ts is None else anim_ts)
 
@@ -1281,7 +1318,7 @@ def draw_corridor_tracker(
             min_gap=2,
         )
         for y_dot, (_, b) in zip(past_dot_ys, past_only):
-            c_dot, _, _, _ = _get_corridor_colors(b, gfx=g, colors=cfg_colors)
+            c_dot, _, _, _ = _get_corridor_colors(b, gfx=g, colors=cfg_colors, thresholds=cfg_thr)
             canvas.SetPixel(
                 0,
                 y_dot,
@@ -1400,7 +1437,7 @@ def draw_corridor_tracker(
     # For 2-digit hours (leading '1' at x=7..8), bends span {2..5} (4 columns for up to 3 buses).
     label_mids = [yb - 3 for yb in label_baselines]
     n_buses = len(dot_ys)
-    leader_colors = [_get_corridor_colors(b, gfx=g, colors=cfg_colors)[3] for _, b in positioned]
+    leader_colors = [_get_corridor_colors(b, text_pct=text_pct, gfx=g, colors=cfg_colors, thresholds=cfg_thr)[3] for _, b in positioned]
     color_keys = [(c.red, c.green, c.blue) for c in leader_colors]
     per_bus_cands = [
         (2, 3, 4, 5) if len(eta_str) >= 5 else (2, 3, 4, 5, 6, 7, 8)
@@ -1471,7 +1508,7 @@ def draw_corridor_tracker(
         y_mid = label_mids[idx]
         x_bend = bend_xs[idx]
         eta_str, _ = row_strings[idx]
-        _, _, _, c_leader = _get_corridor_colors(b, gfx=g, colors=cfg_colors)
+        _, _, _, c_leader = _get_corridor_colors(b, text_pct=text_pct, gfx=g, colors=cfg_colors, thresholds=cfg_thr)
         if len(eta_str) >= 5:
             # 2-digit hour (10-12): leading '1' leftmost lit pixel at x=7 -> x_end = 6
             xb = min(5, x_bend)
@@ -1492,7 +1529,7 @@ def draw_corridor_tracker(
 
     # Draw single-pixel bus markers on Western Ave (x=0) and fixed-column ETA / right-aligned countdown text
     for y_dot, (_, b), y_base, (eta_str, cd_str) in zip(dot_ys, positioned, label_baselines, row_strings):
-        c_dot, c_eta, c_cd, _ = _get_corridor_colors(b, text_pct=text_pct, gfx=g, colors=cfg_colors)
+        c_dot, c_eta, c_cd, _ = _get_corridor_colors(b, text_pct=text_pct, gfx=g, colors=cfg_colors, thresholds=cfg_thr)
         canvas.SetPixel(
             0,
             y_dot,
@@ -1622,6 +1659,7 @@ def draw_tracker(canvas):
         past_eta = show_past_eta
         txt_pct = text_brightness
         colors_snap = dict(color_config)
+        thr_snap = dict(threshold_config)
         dot_eff = bus_dot_effect
         sim_hm = demo_clock_hm if demo_mode is not None else None
 
@@ -1637,6 +1675,7 @@ def draw_tracker(canvas):
             text_pct=txt_pct,
             use_gps_pos=gps_on,
             colors=colors_snap,
+            thresholds=thr_snap,
             dot_effect=dot_eff,
         )
     else:
@@ -1684,6 +1723,7 @@ def _render_web_frame():
         past_eta = show_past_eta
         txt_pct = text_brightness
         colors_snap = dict(color_config)
+        thr_snap = dict(threshold_config)
         dot_eff = bus_dot_effect
         sim_hm = demo_clock_hm if demo_mode is not None else None
 
@@ -1705,6 +1745,7 @@ def _render_web_frame():
                     gfx=m_gfx,
                     f_sm_arg=m_sm,
                     colors=colors_snap,
+                    thresholds=thr_snap,
                     dot_effect=dot_eff,
                 )
             else:
@@ -2038,7 +2079,7 @@ def _resolve_small_font_path():
 
 def main():
     global font, small_font, always_active, demo_mode, demo_label, fetch_error, first_fetch_done
-    global active_provider, display_mode, show_past_eta, use_gps, bus_dot_effect, color_config, panel_brightness, text_brightness
+    global active_provider, display_mode, show_past_eta, use_gps, bus_dot_effect, color_config, threshold_config, panel_brightness, text_brightness
 
     args = _parse_args()
 
@@ -2059,6 +2100,8 @@ def main():
             bus_dot_effect = user_cfg["bus_dot_effect"]
         if "colors" in user_cfg:
             color_config = dict(user_cfg["colors"])
+        if "thresholds" in user_cfg:
+            threshold_config = dict(user_cfg["thresholds"])
 
     if args.view is not None:
         display_mode = args.view

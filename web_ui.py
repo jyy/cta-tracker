@@ -376,6 +376,9 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     border-radius: 9px;
     padding: 7px 9px;
   }
+  .color-item.full {
+    grid-column: 1 / -1;
+  }
   .color-meta {
     min-width: 0;
   }
@@ -402,6 +405,73 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
   }
   input[type="color"]::-webkit-color-swatch-wrapper { padding: 2px; }
   input[type="color"]::-webkit-color-swatch { border: none; border-radius: 4px; }
+  .zone-bar {
+    display: flex;
+    height: 24px;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    margin-bottom: 12px;
+    font-size: 0.7rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .zone-seg {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    overflow: hidden;
+    padding: 0 4px;
+    transition: flex-grow 0.15s ease;
+  }
+  .zone-seg:not(:last-child) { border-right: 1px solid rgba(255,255,255,0.12); }
+  .zone-wait { background: rgba(220, 230, 255, 0.14); color: #dce6ff; }
+  .zone-leave { background: rgba(0, 230, 77, 0.24); color: #7dffab; }
+  .zone-hurry { background: rgba(255, 135, 0, 0.28); color: #ffb966; }
+  .zone-now { background: rgba(255, 59, 59, 0.28); color: #ff8a8a; }
+  .stepper {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .stepper button {
+    width: 34px;
+    height: 32px;
+    border: none;
+    border-radius: 7px;
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 1rem;
+    font-weight: 700;
+    cursor: pointer;
+    line-height: 1;
+  }
+  .stepper button:hover:not(:disabled) { background: rgba(30, 175, 255, 0.25); }
+  .stepper button:disabled { opacity: 0.28; cursor: not-allowed; }
+  .stepper-val {
+    min-width: 58px;
+    text-align: center;
+    font-size: 0.82rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .zone-pill {
+    display: inline-block;
+    padding: 4px 10px;
+    border-radius: 7px;
+    font-size: 0.82rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: #dce6ff;
+  }
 </style>
 </head>
 <body>
@@ -461,7 +531,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       <div class="slider-header">
         <div>
           <div class="slider-label">Small Font Text Brightness</div>
-          <div class="slider-hint">Dims 3×5 clock &amp; ETAs to prevent blooming while keeping dots crisp</div>
+          <div class="slider-hint">Dims 3×5 clock, ETAs &amp; lead lines relatively while keeping bus dots crisp</div>
         </div>
         <div class="slider-val" id="textBrightVal">75%</div>
       </div>
@@ -536,6 +606,64 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 
   <section class="card">
     <div class="card-title">
+      <span>Minute Thresholds</span>
+      <button type="button" class="mini-btn" id="btnResetThr">Reset</button>
+    </div>
+
+    <div class="zone-bar" aria-label="Minute urgency zones">
+      <div class="zone-seg zone-wait" id="barWait">≥8m</div>
+      <div class="zone-seg zone-leave" id="barLeave">4–7m</div>
+      <div class="zone-seg zone-hurry" id="barHurry">2–3m</div>
+      <div class="zone-seg zone-now" id="barNow">≤1m</div>
+    </div>
+
+    <div class="control-row">
+      <div>
+        <div class="control-label" id="thr_lbl_wait" style="color:#e1ebff;">Wait</div>
+        <div class="control-sub">Heads-up, stay inside (auto above Leave)</div>
+      </div>
+      <span class="zone-pill" id="thr_wait_val">≥ 8m</span>
+    </div>
+
+    <div class="control-row">
+      <div>
+        <div class="control-label" id="thr_lbl_leave" style="color:#00ff32;">Leave</div>
+        <div class="control-sub">Ideal walk-out-the-door window</div>
+      </div>
+      <div class="stepper">
+        <button type="button" id="thr_leave_dec" data-thr="leave_max" data-delta="-1" aria-label="Decrease Leave max">−</button>
+        <span class="stepper-val" id="thr_leave_val">4–7m</span>
+        <button type="button" id="thr_leave_inc" data-thr="leave_max" data-delta="1" aria-label="Increase Leave max">+</button>
+      </div>
+    </div>
+
+    <div class="control-row">
+      <div>
+        <div class="control-label" id="thr_lbl_hurry" style="color:#ff8700;">Hurry</div>
+        <div class="control-sub">Tight walk / jog to stop</div>
+      </div>
+      <div class="stepper">
+        <button type="button" id="thr_hurry_dec" data-thr="hurry_max" data-delta="-1" aria-label="Decrease Hurry max">−</button>
+        <span class="stepper-val" id="thr_hurry_val">2–3m</span>
+        <button type="button" id="thr_hurry_inc" data-thr="hurry_max" data-delta="1" aria-label="Increase Hurry max">+</button>
+      </div>
+    </div>
+
+    <div class="control-row">
+      <div>
+        <div class="control-label" id="thr_lbl_now" style="color:#ff2323;">Now</div>
+        <div class="control-sub">Too late / arriving at Berteau</div>
+      </div>
+      <div class="stepper">
+        <button type="button" id="thr_now_dec" data-thr="now_max" data-delta="-1" aria-label="Decrease Now max">−</button>
+        <span class="stepper-val" id="thr_now_val">≤ 1m</span>
+        <button type="button" id="thr_now_inc" data-thr="now_max" data-delta="1" aria-label="Increase Now max">+</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-title">
       <span>Colors &amp; Bus Dot</span>
       <button type="button" class="mini-btn" id="btnResetColors">Reset Colors</button>
     </div>
@@ -561,29 +689,25 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         <span class="color-meta"><div class="color-name">Berteau Stop</div><div class="color-hex" id="hex_berteau">#1eafff</div></span>
         <input type="color" id="col_berteau" data-color="berteau" value="#1eafff">
       </label>
-      <label class="color-item">
-        <span class="color-meta"><div class="color-name">Past-Berteau Bus</div><div class="color-hex" id="hex_past_bus">#1eafff</div></span>
-        <input type="color" id="col_past_bus" data-color="past_bus" value="#1eafff">
+      <label class="color-item full">
+        <span class="color-meta"><div class="color-name" id="lbl_leader_wait">Wait (≥8m)</div><div class="color-hex" id="hex_leader_wait">#e1ebff</div></span>
+        <input type="color" id="col_leader_wait" data-color="leader_wait" value="#e1ebff">
       </label>
-      <label class="color-item">
-        <span class="color-meta"><div class="color-name">Past-Berteau Lead</div><div class="color-hex" id="hex_past_leader">#0c4673</div></span>
-        <input type="color" id="col_past_leader" data-color="past_leader" value="#0c4673">
+      <label class="color-item full">
+        <span class="color-meta"><div class="color-name" id="lbl_leader_leave">Leave (4–7m)</div><div class="color-hex" id="hex_leader_leave">#00ff32</div></span>
+        <input type="color" id="col_leader_leave" data-color="leader_leave" value="#00ff32">
       </label>
-      <label class="color-item">
-        <span class="color-meta"><div class="color-name">Lead: Wait (≥8m)</div><div class="color-hex" id="hex_leader_wait">#464b5a</div></span>
-        <input type="color" id="col_leader_wait" data-color="leader_wait" value="#464b5a">
+      <label class="color-item full">
+        <span class="color-meta"><div class="color-name" id="lbl_leader_hurry">Hurry (2–3m)</div><div class="color-hex" id="hex_leader_hurry">#ff8700</div></span>
+        <input type="color" id="col_leader_hurry" data-color="leader_hurry" value="#ff8700">
       </label>
-      <label class="color-item">
-        <span class="color-meta"><div class="color-name">Lead: Leave (4–7m)</div><div class="color-hex" id="hex_leader_leave">#005f19</div></span>
-        <input type="color" id="col_leader_leave" data-color="leader_leave" value="#005f19">
+      <label class="color-item full">
+        <span class="color-meta"><div class="color-name" id="lbl_leader_now">Now (≤1m)</div><div class="color-hex" id="hex_leader_now">#ff2323</div></span>
+        <input type="color" id="col_leader_now" data-color="leader_now" value="#ff2323">
       </label>
-      <label class="color-item">
-        <span class="color-meta"><div class="color-name">Lead: Hurry (2–3m)</div><div class="color-hex" id="hex_leader_hurry">#643700</div></span>
-        <input type="color" id="col_leader_hurry" data-color="leader_hurry" value="#643700">
-      </label>
-      <label class="color-item">
-        <span class="color-meta"><div class="color-name">Lead: Now (≤1m)</div><div class="color-hex" id="hex_leader_now">#640f0f</div></span>
-        <input type="color" id="col_leader_now" data-color="leader_now" value="#640f0f">
+      <label class="color-item full">
+        <span class="color-meta"><div class="color-name">Past-Berteau</div><div class="color-hex" id="hex_past_leader">#1eafff</div></span>
+        <input type="color" id="col_past_leader" data-color="past_leader" value="#1eafff">
       </label>
     </div>
   </section>
@@ -674,6 +798,13 @@ function isDirty(s) {
     const sv = (savedCols[k] || defCols[k] || "").toLowerCase();
     return sv !== (curCols[k] || "").toLowerCase();
   });
+  const savedThr = c.thresholds || {};
+  const curThr = s.thresholds || {};
+  const defThr = s.default_thresholds || { now_max: 1, hurry_max: 3, leave_max: 7 };
+  const thrChanged = ["now_max", "hurry_max", "leave_max"].some((k) => {
+    const sv = savedThr[k] !== undefined ? savedThr[k] : defThr[k];
+    return sv !== curThr[k];
+  });
   return (
     c.brightness !== s.brightness ||
     c.text_brightness !== s.text_brightness ||
@@ -682,16 +813,32 @@ function isDirty(s) {
     Boolean(c.use_gps) !== Boolean(s.use_gps) ||
     (c.bus_dot_effect || "solid") !== (s.bus_dot_effect || "solid") ||
     colorsChanged ||
+    thrChanged ||
     (c.provider && s.provider && c.provider !== "auto" && c.provider !== s.provider)
   );
 }
 
-function busDotColor(b, colors) {
-  if (b.past_origin) return (colors && colors.past_bus) || "#1eafff";
-  if (b.text === "DUE" || b.sort_val <= 1) return "#ff3b3b";
-  if (b.sort_val <= 3) return "#ff8700";
-  if (b.sort_val <= 7) return "#00e64d";
-  return "#dce6ff";
+function fmtRange(lo, hi) {
+  return lo === hi ? `${lo}m` : `${lo}–${hi}m`;
+}
+
+function hexToRgba(hex, alpha) {
+  if (!hex || !/^#[0-9a-fA-F]{6}$/.test(hex)) return `rgba(225, 235, 255, ${alpha})`;
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function busDotColor(b, colors, thresholds) {
+  const c = colors || {};
+  if (b.past_origin) return c.past_leader || "#1eafff";
+  const t = thresholds || { now_max: 1, hurry_max: 3, leave_max: 7 };
+  const mins = b.text === "DUE" ? 0 : b.sort_val;
+  if (mins <= t.now_max) return c.leader_now || "#ff2323";
+  if (mins <= t.hurry_max) return c.leader_hurry || "#ff8700";
+  if (mins <= t.leave_max) return c.leader_leave || "#00ff32";
+  return c.leader_wait || "#e1ebff";
 }
 
 function applyState(s) {
@@ -744,12 +891,66 @@ function applyState(s) {
   $("dotFlash").classList.toggle("active", eff === "flash");
   syncFramePollRate(eff);
 
+  if (s.thresholds) {
+    const n = s.thresholds.now_max;
+    const h = s.thresholds.hurry_max;
+    const l = s.thresholds.leave_max;
+    const nowTxt = n === 0 ? "<1m" : `≤${n}m`;
+    const hurryTxt = fmtRange(n + 1, h);
+    const leaveTxt = fmtRange(h + 1, l);
+    const waitTxt = `≥${l + 1}m`;
+
+    $("thr_now_val").textContent = nowTxt;
+    $("thr_hurry_val").textContent = hurryTxt;
+    $("thr_leave_val").textContent = leaveTxt;
+    $("thr_wait_val").textContent = waitTxt;
+
+    $("barNow").textContent = nowTxt;
+    $("barHurry").textContent = hurryTxt;
+    $("barLeave").textContent = leaveTxt;
+    $("barWait").textContent = waitTxt;
+
+    $("barNow").style.flexGrow = String(Math.max(1, n + 1));
+    $("barHurry").style.flexGrow = String(Math.max(1, h - n));
+    $("barLeave").style.flexGrow = String(Math.max(1, l - h));
+    $("barWait").style.flexGrow = String(Math.max(2, Math.max(15, l + 4) - l));
+
+    // Strictly enforce non-overlapping bounds: 0 <= now_max < hurry_max < leave_max <= 30
+    $("thr_now_dec").disabled = n <= 0;
+    $("thr_now_inc").disabled = n >= h - 1;
+    $("thr_hurry_dec").disabled = h <= n + 1;
+    $("thr_hurry_inc").disabled = h >= l - 1;
+    $("thr_leave_dec").disabled = l <= h + 1;
+    $("thr_leave_inc").disabled = l >= 30;
+
+    $("lbl_leader_now").textContent = `Now (${nowTxt})`;
+    $("lbl_leader_hurry").textContent = `Hurry (${hurryTxt})`;
+    $("lbl_leader_leave").textContent = `Leave (${leaveTxt})`;
+    $("lbl_leader_wait").textContent = `Wait (${waitTxt})`;
+  }
+
   if (s.colors) {
     Object.entries(s.colors).forEach(([k, hex]) => {
       const inp = $(`col_${k}`);
       const lbl = $(`hex_${k}`);
       if (inp && document.activeElement !== inp) inp.value = hex;
       if (lbl) lbl.textContent = hex;
+    });
+    const zoneStyles = [
+      ["leader_wait", "thr_lbl_wait", "barWait", "#e1ebff"],
+      ["leader_leave", "thr_lbl_leave", "barLeave", "#00ff32"],
+      ["leader_hurry", "thr_lbl_hurry", "barHurry", "#ff8700"],
+      ["leader_now", "thr_lbl_now", "barNow", "#ff2323"],
+    ];
+    zoneStyles.forEach(([key, lblId, barId, fallback]) => {
+      const hex = s.colors[key] || fallback;
+      const lblEl = $(lblId);
+      const barEl = $(barId);
+      if (lblEl) lblEl.style.color = hex;
+      if (barEl) {
+        barEl.style.background = hexToRgba(hex, 0.24);
+        barEl.style.color = hex;
+      }
     });
   }
 
@@ -791,7 +992,7 @@ function applyState(s) {
     busList.innerHTML = `<div class="empty-note">NONE — No upcoming buses</div>`;
   } else {
     busList.innerHTML = s.buses.map((b) => {
-      const color = busDotColor(b, s.colors);
+      const color = busDotColor(b, s.colors, s.thresholds);
       const label = b.past_origin ? "Past Berteau" : (b.text === "DUE" ? "<1 min" : `${b.text.replace("m", "")} min`);
       const eta = b.dest_eta ? `Lane Tech ${b.dest_eta}` : "";
       let gpsTag = "";
@@ -895,6 +1096,23 @@ document.querySelectorAll("[data-color]").forEach((el) => {
   });
 });
 $("btnResetColors").addEventListener("click", () => postJson("/api/settings", { reset_colors: true }));
+$("btnResetThr").addEventListener("click", () => postJson("/api/settings", { reset_thresholds: true }));
+document.querySelectorAll("[data-thr]").forEach((el) => {
+  el.addEventListener("click", () => {
+    if (!latestState || !latestState.thresholds) return;
+    const key = el.dataset.thr;
+    const delta = parseInt(el.dataset.delta, 10);
+    const t = Object.assign({}, latestState.thresholds);
+    const nextVal = t[key] + delta;
+    // Guard client-side against any overlap before posting
+    if (key === "now_max" && (nextVal < 0 || nextVal >= t.hurry_max)) return;
+    if (key === "hurry_max" && (nextVal <= t.now_max || nextVal >= t.leave_max)) return;
+    if (key === "leave_max" && (nextVal <= t.hurry_max || nextVal > 30)) return;
+    const patch = {};
+    patch[key] = nextVal;
+    postJson("/api/settings", { thresholds: patch }).catch(console.error);
+  });
+});
 document.querySelectorAll("[data-prov]").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { provider: el.dataset.prov }));
 });
