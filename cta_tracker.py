@@ -1431,16 +1431,15 @@ def draw_corridor_tracker(
         row_strings.append((eta_str, cd_str))
 
     # Assign globally optimal per-bus bend X coordinates so no two leaders share a vertical column
-    # and H-V-H lines never cross or fuse.
-    # For 1-digit hours (ETA at x=10), bends span {2..8} centered at 5 -> clean (7, 5, 3) staircase
-    # leaving x=2 dark next to the Berteau tick and x=8..9 clear before the hour digit.
-    # For 2-digit hours (leading '1' at x=7..8), bends span {2..5} (4 columns for up to 3 buses).
+    # and H-V-H lines never cross or fuse, keeping a 1px dark buffer before the hour digit's bounding box.
+    # For 1-digit hours (ETA at x=10, x_end=8 or 9 for '1'), bends span {2..7} -> clean (7, 5, 3) staircase.
+    # For 2-digit hours (leading '1' at x=7..8, x_end=5 with x=6 dark), bends span {2..5} (4 cols for <=3 buses).
     label_mids = [yb - 3 for yb in label_baselines]
     n_buses = len(dot_ys)
     leader_colors = [_get_corridor_colors(b, text_pct=text_pct, gfx=g, colors=cfg_colors, thresholds=cfg_thr)[3] for _, b in positioned]
     color_keys = [(c.red, c.green, c.blue) for c in leader_colors]
     per_bus_cands = [
-        (2, 3, 4, 5) if len(eta_str) >= 5 else (2, 3, 4, 5, 6, 7, 8)
+        (2, 3, 4, 5) if len(eta_str) >= 5 else (2, 3, 4, 5, 6, 7)
         for eta_str, _ in row_strings
     ]
     ideal_bend_x = [4 if len(eta_str) >= 5 else 5 for eta_str, _ in row_strings]
@@ -1510,28 +1509,32 @@ def draw_corridor_tracker(
         eta_str, _ = row_strings[idx]
         _, _, _, c_leader = _get_corridor_colors(b, text_pct=text_pct, gfx=g, colors=cfg_colors, thresholds=cfg_thr)
         if len(eta_str) >= 5:
-            # 2-digit hour (10-12): leading '1' leftmost lit pixel at x=7 -> x_end = 6
+            # 2-digit hour (10-12): leading '1' leftmost lit pixel at x=7 -> 1px dark buffer at x=6, x_end = 5
             xb = min(5, x_bend)
-            x_end = 6
+            x_end = 5
         else:
-            # 1-digit hour at x=10: '1' leftmost lit pixel at x=11 -> x_end = 10; '2'-'9' at x=10 -> x_end = 9
+            # 1-digit hour at x=10: '1' lit at x=11 -> x_end = 9 (x=10 dark); '2'-'9' lit at x=10 -> x_end = 8 (x=9 dark)
             xb = x_bend
-            x_end = 10 if eta_str[0] == "1" else 9
+            x_end = 9 if eta_str[0] == "1" else 8
 
-        g.DrawLine(canvas, 1, y_dot, xb, y_dot, c_leader)
+        x_start = 2 if y_dot == y_berteau else 1
+        g.DrawLine(canvas, x_start, y_dot, xb, y_dot, c_leader)
         if y_mid != y_dot:
             g.DrawLine(canvas, xb, y_dot, xb, y_mid, c_leader)
-        g.DrawLine(canvas, xb, y_mid, x_end, y_mid, c_leader)
+        if x_end > xb:
+            g.DrawLine(canvas, xb, y_mid, x_end, y_mid, c_leader)
 
     # Re-assert Berteau midpoint & Lane Tech 2x2 square on top of dim leader lines
     g.DrawLine(canvas, 0, y_berteau, 1, y_berteau, c_berteau)
     _draw_lanetech_square()
 
-    # Draw single-pixel bus markers on Western Ave (x=0) and fixed-column ETA / right-aligned countdown text
+    # Draw single-pixel bus markers on Western Ave (x=0, or x=2 when sharing the Berteau stop row)
+    # and fixed-column ETA / right-aligned countdown text
     for y_dot, (_, b), y_base, (eta_str, cd_str) in zip(dot_ys, positioned, label_baselines, row_strings):
         c_dot, c_eta, c_cd, _ = _get_corridor_colors(b, text_pct=text_pct, gfx=g, colors=cfg_colors, thresholds=cfg_thr)
+        dot_x = 2 if y_dot == y_berteau else 0
         canvas.SetPixel(
-            0,
+            dot_x,
             y_dot,
             int(round(c_dot.red * dot_scale)),
             int(round(c_dot.green * dot_scale)),
