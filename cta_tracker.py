@@ -77,7 +77,11 @@ DEFAULT_LEADER_BRIGHTNESS = max(10, min(100, int(os.environ.get("CTA_LEADER_BRIG
 DEFAULT_CORRIDOR_BRIGHTNESS = max(0, min(100, int(os.environ.get("CTA_CORRIDOR_BRIGHTNESS", "25"))))
 CORRIDOR_ROAD_BASE = (169, 195, 255)  # Cool slate road color (matches original ~(45,52,68) at 25%)
 DEFAULT_BUS_DOT_EFFECT = "solid"
-VALID_BUS_DOT_EFFECTS = ("solid", "pulse", "flash")
+VALID_EFFECTS = ("solid", "pulse", "flash")
+VALID_BUS_DOT_EFFECTS = VALID_EFFECTS
+EFFECT_ZONES = ("wait", "leave", "hurry", "now", "past")
+DEFAULT_DOT_EFFECTS = {z: "solid" for z in EFFECT_ZONES}
+DEFAULT_LEADER_EFFECTS = {z: "solid" for z in EFFECT_ZONES}
 DEFAULT_COLORS = {
     "clock": "#ffb400",
     "berteau": "#1eafff",
@@ -135,6 +139,16 @@ def _normalize_thresholds(raw, base=None):
     l = max(h + 1, min(30, int(cur["leave_max"])))
     return {"now_max": n, "hurry_max": h, "leave_max": l}
 
+def _normalize_zone_effects(raw, base=None):
+    """Validate per-zone effect map ('wait', 'leave', 'hurry', 'now', 'past' -> 'solid'|'pulse'|'flash')."""
+    out = dict(base if base is not None else DEFAULT_DOT_EFFECTS)
+    if isinstance(raw, dict):
+        for z in EFFECT_ZONES:
+            val = raw.get(z)
+            if isinstance(val, str) and val.strip().lower() in VALID_EFFECTS:
+                out[z] = val.strip().lower()
+    return out
+
 # Global state for predictions (guarded by state_lock)
 state_lock = threading.Lock()
 predictions = []
@@ -162,6 +176,8 @@ text_brightness = DEFAULT_TEXT_BRIGHTNESS
 leader_brightness = DEFAULT_LEADER_BRIGHTNESS
 corridor_brightness = DEFAULT_CORRIDOR_BRIGHTNESS
 bus_dot_effect = DEFAULT_BUS_DOT_EFFECT
+dot_effects = dict(DEFAULT_DOT_EFFECTS)
+leader_effects = dict(DEFAULT_LEADER_EFFECTS)
 color_config = dict(DEFAULT_COLORS)
 threshold_config = dict(DEFAULT_THRESHOLDS)
 saved_config = {}
@@ -265,8 +281,13 @@ def _normalize_config(raw, migrate_legacy=False):
         cfg["show_past_eta"] = raw["show_past_eta"]
     if isinstance(raw.get("use_gps"), bool):
         cfg["use_gps"] = raw["use_gps"]
-    if raw.get("bus_dot_effect") in VALID_BUS_DOT_EFFECTS:
-        cfg["bus_dot_effect"] = raw["bus_dot_effect"]
+    if isinstance(raw.get("dot_effects"), dict):
+        cfg["dot_effects"] = _normalize_zone_effects(raw["dot_effects"])
+    elif raw.get("bus_dot_effect") in VALID_EFFECTS:
+        # Backward compatibility with legacy single global bus_dot_effect
+        cfg["dot_effects"] = {z: raw["bus_dot_effect"] for z in EFFECT_ZONES}
+    if isinstance(raw.get("leader_effects"), dict):
+        cfg["leader_effects"] = _normalize_zone_effects(raw["leader_effects"])
     if isinstance(raw.get("colors"), dict):
         cfg["colors"] = _normalize_colors(raw["colors"], migrate_legacy=migrate_legacy)
     if isinstance(raw.get("thresholds"), dict):
@@ -512,12 +533,12 @@ def _update_predictions_locked(parsed_buses, now_ts=None):
     active_origin_buses.sort(key=lambda x: x["sort_val"])
     predictions = [b["text"] for b in active_origin_buses[:2]]
 
-    # Corridor display: keep past-origin buses (cruising Berteau -> Lane Tech) plus top 3 upcoming buses
+    # Corridor display: keep all past-origin buses (cruising Berteau -> Lane Tech) plus top 3 upcoming buses
     past_buses = [b for b in active_corridor if b["past_origin"]]
     past_buses.sort(key=lambda b: b["dest_epoch"] or 0)
     upcoming_buses = [b for b in active_corridor if not b["past_origin"]]
     upcoming_buses.sort(key=lambda b: (b["sort_val"], b["origin_epoch"] or 0))
-    corridor_buses = past_buses[:2] + upcoming_buses[:3]
+    corridor_buses = past_buses + upcoming_buses[:3]
 
     fetch_error = False
     first_fetch_done = True
@@ -625,7 +646,8 @@ def _current_persisted_dict_locked():
         "display_mode": display_mode,
         "show_past_eta": bool(show_past_eta),
         "use_gps": bool(use_gps),
-        "bus_dot_effect": bus_dot_effect,
+        "dot_effects": dict(dot_effects),
+        "leader_effects": dict(leader_effects),
         "colors": dict(color_config),
         "thresholds": dict(threshold_config),
         "provider": active_provider.name if active_provider else "auto",
@@ -669,7 +691,9 @@ def _build_state_payload_locked():
         "display_mode": display_mode,
         "show_past_eta": bool(show_past_eta),
         "use_gps": bool(use_gps),
-        "bus_dot_effect": bus_dot_effect,
+        "dot_effects": dict(dot_effects),
+        "leader_effects": dict(leader_effects),
+        "default_effects": dict(DEFAULT_DOT_EFFECTS),
         "colors": dict(color_config),
         "default_colors": dict(DEFAULT_COLORS),
         "thresholds": dict(threshold_config),
@@ -694,7 +718,7 @@ def _build_state_payload_locked():
 
 def _apply_settings_locked(data):
     """Apply live settings updates under state_lock. Returns optional subtitle update string."""
-    global panel_brightness, text_brightness, leader_brightness, corridor_brightness, display_mode, show_past_eta, use_gps, bus_dot_effect, color_config, threshold_config, active_provider
+    global panel_brightness, text_brightness, leader_brightness, corridor_brightness, display_mode, show_past_eta, use_gps, bus_dot_effect, dot_effects, leader_effects, color_config, threshold_config, active_provider
     global demo_mode, demo_clock_hm, demo_active_preset, demo_diag_state, demo_label, force_sleep, last_wakeup_time
 
     if "brightness" in data and data["brightness"] is not None:
@@ -709,8 +733,16 @@ def _apply_settings_locked(data):
         display_mode = data["display_mode"]
     if "show_past_eta" in data and isinstance(data["show_past_eta"], bool):
         show_past_eta = data["show_past_eta"]
-    if data.get("bus_dot_effect") in VALID_BUS_DOT_EFFECTS:
+    if data.get("bus_dot_effect") in VALID_EFFECTS:
         bus_dot_effect = data["bus_dot_effect"]
+        dot_effects = {z: bus_dot_effect for z in EFFECT_ZONES}
+    if isinstance(data.get("dot_effects"), dict):
+        dot_effects = _normalize_zone_effects(data["dot_effects"], base=dot_effects)
+    if isinstance(data.get("leader_effects"), dict):
+        leader_effects = _normalize_zone_effects(data["leader_effects"], base=leader_effects)
+    if data.get("reset_effects"):
+        dot_effects = dict(DEFAULT_DOT_EFFECTS)
+        leader_effects = dict(DEFAULT_LEADER_EFFECTS)
     if isinstance(data.get("colors"), dict):
         merged = dict(color_config)
         for k, v in data["colors"].items():
@@ -1143,31 +1175,47 @@ def _scale_color(r, g, b, pct, gfx=None):
     s = max(0.0, min(1.0, float(pct) / 100.0))
     return g_mod.Color(int(round(r * s)), int(round(g * s)), int(round(b * s)))
 
-def _bus_dot_scale(effect, now_ts):
-    """Return brightness multiplier (0..1) for bus dots based on selected dot effect."""
+def _effect_scale(effect, now_ts, off_floor=0.12):
+    """Return brightness multiplier (0..1) for solid, smooth pulse, or crisp flash."""
     if effect == "pulse":
-        return 0.25 + 0.75 * (0.5 + 0.5 * math.sin(now_ts * (2.0 * math.pi / 1.5)))
+        lo = 0.25 if off_floor > 0 else 0.20
+        return lo + (1.0 - lo) * (0.5 + 0.5 * math.sin(now_ts * (2.0 * math.pi / 1.5)))
     if effect == "flash":
-        return 1.0 if (now_ts % 1.0) < 0.6 else 0.12
+        return 1.0 if (now_ts % 1.0) < 0.6 else off_floor
     return 1.0
+
+def _get_bus_zone(bus_entry, thresholds=None):
+    """Return urgency zone key ('past', 'now', 'hurry', 'leave', or 'wait') for a bus entry."""
+    if bus_entry.get("past_origin"):
+        return "past"
+    thr = thresholds if thresholds is not None else threshold_config
+    now_max = int(thr.get("now_max", DEFAULT_THRESHOLDS["now_max"]))
+    hurry_max = int(thr.get("hurry_max", DEFAULT_THRESHOLDS["hurry_max"]))
+    leave_max = int(thr.get("leave_max", DEFAULT_THRESHOLDS["leave_max"]))
+    pred_str = bus_entry.get("text", "")
+    mins = 0 if pred_str == "DUE" else (int(pred_str[:-1]) if pred_str.endswith("m") and pred_str[:-1].isdigit() else 99)
+    if mins <= now_max:
+        return "now"
+    if mins <= hurry_max:
+        return "hurry"
+    if mins <= leave_max:
+        return "leave"
+    return "wait"
 
 def _get_corridor_colors(bus_entry, text_pct=100, leader_pct=None, gfx=None, colors=None, thresholds=None):
     """Return (dot_color, eta_color, countdown_color, leader_color) from each zone's configured color.
 
     All elements scale with hardware panel brightness:
-    - Bus dot: 100% of chosen color (modulated by dot_effect when pulsing/flashing)
+    - Bus dot: 100% of chosen color (modulated by per-zone dot effect)
     - Lane Tech ETA & Minutes to Berteau: text_pct% of chosen color
-    - Lead line: leader_pct% of chosen color
+    - Lead line: leader_pct% of chosen color (modulated by per-zone leader effect)
     """
     g = gfx if gfx is not None else graphics
     cfg = colors if colors is not None else color_config
-    thr = thresholds if thresholds is not None else threshold_config
     ldr_pct = leader_brightness if leader_pct is None else leader_pct
-    now_max = int(thr.get("now_max", DEFAULT_THRESHOLDS["now_max"]))
-    hurry_max = int(thr.get("hurry_max", DEFAULT_THRESHOLDS["hurry_max"]))
-    leave_max = int(thr.get("leave_max", DEFAULT_THRESHOLDS["leave_max"]))
+    zone = _get_bus_zone(bus_entry, thresholds=thresholds)
 
-    if bus_entry.get("past_origin"):
+    if zone == "past":
         # Already passed Berteau, cruising south to Lane Tech
         base_rgb = _hex_to_rgb(cfg.get("past_leader"), BERTEAU_BLUE)
         return (
@@ -1177,18 +1225,14 @@ def _get_corridor_colors(bus_entry, text_pct=100, leader_pct=None, gfx=None, col
             _scale_color(*base_rgb, ldr_pct, gfx=g),
         )
 
-    pred_str = bus_entry.get("text", "")
-    mins = 0 if pred_str == "DUE" else (int(pred_str[:-1]) if pred_str.endswith("m") and pred_str[:-1].isdigit() else 99)
-
-    if mins <= now_max:
-        base_rgb = _hex_to_rgb(cfg.get("leader_now"), (255, 35, 35))
-    elif mins <= hurry_max:
-        base_rgb = _hex_to_rgb(cfg.get("leader_hurry"), (255, 135, 0))
-    elif mins <= leave_max:
-        base_rgb = _hex_to_rgb(cfg.get("leader_leave"), (0, 255, 50))
-    else:
-        base_rgb = _hex_to_rgb(cfg.get("leader_wait"), (225, 235, 255))
-
+    zone_defaults = {
+        "now": ("leader_now", (255, 35, 35)),
+        "hurry": ("leader_hurry", (255, 135, 0)),
+        "leave": ("leader_leave", (0, 255, 50)),
+        "wait": ("leader_wait", (225, 235, 255)),
+    }
+    col_key, fallback_rgb = zone_defaults[zone]
+    base_rgb = _hex_to_rgb(cfg.get(col_key), fallback_rgb)
     c_text = _scale_color(*base_rgb, text_pct, gfx=g)
     return (
         g.Color(*base_rgb),
@@ -1255,6 +1299,8 @@ def draw_corridor_tracker(
     colors=None,
     thresholds=None,
     dot_effect=None,
+    dot_eff_map=None,
+    leader_eff_map=None,
     anim_ts=None,
 ):
     """Draws the Western Ave North->South corridor (top -> Berteau midpoint -> Lane Tech bottom)."""
@@ -1271,8 +1317,14 @@ def draw_corridor_tracker(
         use_gps_pos = use_gps
     cfg_colors = colors if colors is not None else color_config
     cfg_thr = thresholds if thresholds is not None else threshold_config
-    eff_mode = dot_effect if dot_effect is not None else bus_dot_effect
-    dot_scale = _bus_dot_scale(eff_mode, time.time() if anim_ts is None else anim_ts)
+    if dot_eff_map is not None:
+        cfg_dot_eff = dot_eff_map
+    elif dot_effect is not None:
+        cfg_dot_eff = {z: dot_effect for z in EFFECT_ZONES}
+    else:
+        cfg_dot_eff = dot_effects
+    cfg_lead_eff = leader_eff_map if leader_eff_map is not None else leader_effects
+    anim_now = time.time() if anim_ts is None else anim_ts
 
     # 1. Top-Right Clock (baseline y=5 -> lit rows y=0..4 in hzeller BDF coords); top-left stays open for Western Ave
     h_str, m_str = _format_12h_hm(now)
@@ -1303,9 +1355,15 @@ def draw_corridor_tracker(
     if corridor_pct > 0:
         g.DrawLine(canvas, 0, y_top, 0, y_lanetech, c_road)
 
-    # Berteau midpoint cross-street tick (y=15, x=0..1)
+    # Berteau midpoint 2x2 stop square (x=0..1, y=14..15) — exact 14/2/14/2 symmetry with Lane Tech (y=30..31)
     c_berteau = g.Color(*_hex_to_rgb(cfg_colors.get("berteau"), BERTEAU_BLUE))
-    g.DrawLine(canvas, 0, y_berteau, 1, y_berteau, c_berteau)
+    berteau_rows = (y_berteau - 1, y_berteau)
+
+    def _draw_berteau_square():
+        for by in berteau_rows:
+            g.DrawLine(canvas, 0, by, 1, by, c_berteau)
+
+    _draw_berteau_square()
 
     # Lane Tech Myrtle Green & Old Gold 2x2 checkerboard at bottom (x=0..1, y=30..31)
     c_lt_green = g.Color(0, 155, 65)
@@ -1337,38 +1395,8 @@ def draw_corridor_tracker(
             return int(round(_clamp_monotonic_corridor_y(b, raw_y, max_y)))
         return int(round(raw_y))
 
-    # 4a. When hiding times past Berteau, draw past-Berteau buses as single-pixel bright blue dots
-    if not include_past_eta:
-        past_only = [(_compute_y_dot(b), b) for b in corridor_list if b.get("past_origin")]
-        past_only.sort(key=lambda item: item[0])
-        past_dot_ys = _solve_non_overlapping_rows(
-            [yd for yd, _ in past_only],
-            min_y=y_berteau + 1,
-            max_y=y_lanetech - 1,
-            min_gap=2,
-        )
-        for y_dot, (_, b) in zip(past_dot_ys, past_only):
-            c_dot, _, _, _ = _get_corridor_colors(b, gfx=g, colors=cfg_colors, thresholds=cfg_thr)
-            canvas.SetPixel(
-                0,
-                y_dot,
-                int(round(c_dot.red * dot_scale)),
-                int(round(c_dot.green * dot_scale)),
-                int(round(c_dot.blue * dot_scale)),
-            )
-
-        labeled_candidates = [b for b in corridor_list if not b.get("past_origin")][:3]
-    else:
-        past_part = [b for b in corridor_list if b.get("past_origin")][:1]
-        up_part = [b for b in corridor_list if not b.get("past_origin")][: max(0, 3 - len(past_part))]
-        labeled_candidates = past_part + up_part
-
-    if not labeled_candidates:
-        return
-
-    # 4b. Order labeled buses strictly North -> South by decreasing ETA (latest on top, soonest on bottom).
-    # When GPS is enabled and some buses have missing GPS info, anchor GPS-positioned buses to their
-    # true location and bound ETA-fallback buses against neighboring GPS buses so lines never cross.
+    # 4a. Separate approaching-Berteau buses (up to 3 labeled) and past-Berteau buses (all shown as dots;
+    # when include_past_eta is True, the one closest to Lane Tech gets a bottom-edge pinned ETA + lead line).
     def _eta_decreasing_key(b):
         past = 1 if b.get("past_origin") else 0
         dest_ep = b.get("dest_epoch")
@@ -1381,66 +1409,115 @@ def draw_corridor_tracker(
             eta_val = now_ts + b.get("sort_val", 99) * 60 + 270
         return (past, -eta_val, -(b.get("sort_val", 0)))
 
-    ordered_buses = sorted(labeled_candidates, key=_eta_decreasing_key)
-    has_gps_flags = [
-        bool(use_gps_pos and (b.get("lat") is not None or b.get("gps_state") == "pre_trip"))
-        for b in ordered_buses
-    ]
-    raw_dots = [_compute_y_dot(b) for b in ordered_buses]
+    def _compute_ordered_dots(bus_list, seg_min, seg_max):
+        """Order buses North->South by decreasing ETA and compute GPS-anchored monotonic y_dot positions."""
+        if not bus_list:
+            return [], []
+        ordered = sorted(bus_list, key=_eta_decreasing_key)
+        has_gps_flags = [
+            bool(use_gps_pos and (b.get("lat") is not None or b.get("gps_state") == "pre_trip"))
+            for b in ordered
+        ]
+        raw_dots = [_compute_y_dot(b) for b in ordered]
 
-    # Step 1: Ensure GPS-bearing buses themselves never invert along decreasing ETA order
-    gps_indices = [i for i, has_g in enumerate(has_gps_flags) if has_g]
-    for k in range(len(gps_indices) - 2, -1, -1):
-        i_prev, i_next = gps_indices[k], gps_indices[k + 1]
-        if raw_dots[i_prev] > raw_dots[i_next]:
-            raw_dots[i_prev] = raw_dots[i_next]
+        # Step 1: Ensure GPS-bearing buses themselves never invert along decreasing ETA order
+        gps_indices = [i for i, has_g in enumerate(has_gps_flags) if has_g]
+        for k in range(len(gps_indices) - 2, -1, -1):
+            i_prev, i_next = gps_indices[k], gps_indices[k + 1]
+            if raw_dots[i_prev] > raw_dots[i_next]:
+                raw_dots[i_prev] = raw_dots[i_next]
 
-    # Step 2: Clamp missing-GPS (ETA-fallback) buses to stay cleanly between neighboring GPS buses
-    if gps_indices:
-        for i, b in enumerate(ordered_buses):
-            if has_gps_flags[i]:
-                continue
-            seg_min = (y_berteau + 1) if b.get("past_origin") else y_top
-            seg_max = (y_lanetech - 1) if b.get("past_origin") else y_berteau
-            left_gps = max((g for g in gps_indices if g < i), default=None)
-            right_gps = min((g for g in gps_indices if g > i), default=None)
-            lo = min(seg_max, raw_dots[left_gps] + 2) if left_gps is not None else seg_min
-            hi = max(seg_min, raw_dots[right_gps] - 2) if right_gps is not None else seg_max
-            lo = max(seg_min, lo)
-            hi = min(seg_max, hi)
-            if lo <= hi:
-                raw_dots[i] = max(lo, min(hi, raw_dots[i]))
-            else:
-                # Neighboring GPS buses are already tight; place at midpoint without crossing
-                l_y = raw_dots[left_gps] if left_gps is not None else seg_min
-                r_y = raw_dots[right_gps] if right_gps is not None else seg_max
-                raw_dots[i] = max(seg_min, min(seg_max, int(round((l_y + r_y) / 2.0))))
+        # Step 2: Clamp missing-GPS (ETA-fallback) buses cleanly between neighboring GPS buses
+        if gps_indices:
+            for i in range(len(ordered)):
+                if has_gps_flags[i]:
+                    continue
+                left_gps = max((gi for gi in gps_indices if gi < i), default=None)
+                right_gps = min((gi for gi in gps_indices if gi > i), default=None)
+                lo = min(seg_max, raw_dots[left_gps] + 2) if left_gps is not None else seg_min
+                hi = max(seg_min, raw_dots[right_gps] - 2) if right_gps is not None else seg_max
+                lo = max(seg_min, lo)
+                hi = min(seg_max, hi)
+                if lo <= hi:
+                    raw_dots[i] = max(lo, min(hi, raw_dots[i]))
+                else:
+                    l_y = raw_dots[left_gps] if left_gps is not None else seg_min
+                    r_y = raw_dots[right_gps] if right_gps is not None else seg_max
+                    raw_dots[i] = max(seg_min, min(seg_max, int(round((l_y + r_y) / 2.0))))
 
-    # Step 3: Final strict monotonicity guarantee along decreasing ETA order
-    for i in range(len(raw_dots) - 2, -1, -1):
-        if raw_dots[i] > raw_dots[i + 1]:
-            raw_dots[i] = raw_dots[i + 1]
+        # Step 3: Final strict monotonicity guarantee along decreasing ETA order
+        for i in range(len(raw_dots) - 2, -1, -1):
+            if raw_dots[i] > raw_dots[i + 1]:
+                raw_dots[i] = raw_dots[i + 1]
 
-    positioned = list(zip(raw_dots, ordered_buses))
+        return ordered, raw_dots
 
-    dot_max_y = (y_lanetech - 1) if include_past_eta else y_berteau
-    pinned_top = [item for item in positioned if item[0] <= y_top]
-    in_corridor = [item for item in positioned if item[0] > y_top]
+    past_candidates = [b for b in corridor_list if b.get("past_origin")]
+    up_candidates = [b for b in corridor_list if not b.get("past_origin")][:3]
 
-    in_corridor_min_y = (y_top + 2) if pinned_top else (y_top + 1)
-    in_corridor_ys = _solve_non_overlapping_rows(
-        [y_dot for y_dot, _ in in_corridor],
-        min_y=min(in_corridor_min_y, dot_max_y),
-        max_y=dot_max_y,
+    # Position ALL past-Berteau buses south of Berteau (y=16..29); last entry is closest to Lane Tech
+    past_ordered, past_raw = _compute_ordered_dots(past_candidates, y_berteau + 1, y_lanetech - 1)
+    past_dot_ys = _solve_non_overlapping_rows(
+        past_raw,
+        min_y=y_berteau + 1,
+        max_y=y_lanetech - 1,
         min_gap=2,
-    )
-    dot_ys = [y_top] * len(pinned_top) + in_corridor_ys
+    ) if past_ordered else []
 
-    # Solve centered non-overlapping baseline y positions for text rows (hzeller BDF: lit rows baseline-5 .. baseline-1)
-    # min_y=11 keeps 1px dark margin (y=5) below clock (y=0..4); max_y=32 puts bottom row at y=27..31;
-    # min_gap=6 keeps 1px dark row between bunched rows while spaced-out buses sit at their true y_dot positions.
-    ideal_baselines = [dy + 3 for dy in dot_ys]
-    label_baselines = _solve_non_overlapping_rows(ideal_baselines, min_y=11, max_y=32, min_gap=6)
+    if include_past_eta and past_ordered:
+        past_labeled = (past_dot_ys[-1], past_ordered[-1])
+        past_dot_only = list(zip(past_dot_ys[:-1], past_ordered[:-1]))
+    else:
+        past_labeled = None
+        past_dot_only = list(zip(past_dot_ys, past_ordered))
+
+    # Position up to 3 approaching-Berteau buses (y=0..15)
+    up_ordered, up_raw = _compute_ordered_dots(up_candidates, y_top, y_berteau)
+    up_pinned_n = sum(1 for yd in up_raw if yd <= y_top)
+    up_in_corridor = [yd for yd in up_raw if yd > y_top]
+    up_in_min_y = (y_top + 2) if up_pinned_n else (y_top + 1)
+    up_in_ys = _solve_non_overlapping_rows(
+        up_in_corridor,
+        min_y=min(up_in_min_y, y_berteau),
+        max_y=y_berteau,
+        min_gap=2,
+    ) if up_in_corridor else []
+    up_dot_ys = [y_top] * up_pinned_n + up_in_ys
+
+    # Draw unlabeled past-Berteau bus dots on Western Ave (x=0)
+    def _draw_past_only_dots():
+        p_scale = _effect_scale(cfg_dot_eff.get("past", "solid"), anim_now, off_floor=0.12)
+        for y_dot, b in past_dot_only:
+            c_dot, _, _, _ = _get_corridor_colors(b, gfx=g, colors=cfg_colors, thresholds=cfg_thr)
+            canvas.SetPixel(
+                0,
+                y_dot,
+                int(round(c_dot.red * p_scale)),
+                int(round(c_dot.green * p_scale)),
+                int(round(c_dot.blue * p_scale)),
+            )
+
+    positioned = list(zip(up_dot_ys, up_ordered))
+    dot_ys = list(up_dot_ys)
+    # Solve centered non-overlapping baseline y positions for approaching bus text rows
+    # (hzeller BDF: lit rows baseline-5 .. baseline-1). When a past-Berteau ETA is pinned at the bottom
+    # edge (y_base=32 -> lit y=27..31), cap approaching baselines at 26 (lit <=25) for a 1px dark gap at y=26.
+    up_max_baseline = 26 if past_labeled is not None else 32
+    label_baselines = _solve_non_overlapping_rows(
+        [dy + 3 for dy in up_dot_ys],
+        min_y=11,
+        max_y=up_max_baseline,
+        min_gap=6,
+    ) if up_dot_ys else []
+
+    if past_labeled is not None:
+        positioned.append(past_labeled)
+        dot_ys.append(past_labeled[0])
+        label_baselines.append(32)
+
+    if not positioned:
+        _draw_past_only_dots()
+        return
 
     # Fixed tabular columns across x=0..31 (9px gutter x=1..9 between corridor x=0 and hour x=10):
     #   x=0     : Western Ave spine + 1px bus dots
@@ -1538,6 +1615,8 @@ def draw_corridor_tracker(
         x_bend = bend_xs[idx]
         eta_str, _ = row_strings[idx]
         _, _, _, c_leader = _get_corridor_colors(b, text_pct=text_pct, leader_pct=leader_pct, gfx=g, colors=cfg_colors, thresholds=cfg_thr)
+        zone = _get_bus_zone(b, thresholds=cfg_thr)
+        lead_scale = _effect_scale(cfg_lead_eff.get(zone, "solid"), anim_now, off_floor=0.0)
         if len(eta_str) >= 5:
             # 2-digit hour (10-12): leading '1' leftmost lit pixel at x=7 -> 1px dark buffer at x=6, x_end = 5
             xb = min(5, x_bend)
@@ -1547,28 +1626,38 @@ def draw_corridor_tracker(
             xb = x_bend
             x_end = 9 if eta_str[0] == "1" else 8
 
-        x_start = 2 if y_dot == y_berteau else 1
-        g.DrawLine(canvas, x_start, y_dot, xb, y_dot, c_leader)
-        if y_mid != y_dot:
-            g.DrawLine(canvas, xb, y_dot, xb, y_mid, c_leader)
-        if x_end > xb:
-            g.DrawLine(canvas, xb, y_mid, x_end, y_mid, c_leader)
+        if lead_scale > 0.0:
+            c_ldr_anim = g.Color(
+                int(round(c_leader.red * lead_scale)),
+                int(round(c_leader.green * lead_scale)),
+                int(round(c_leader.blue * lead_scale)),
+            )
+            x_start = 2 if y_dot in berteau_rows else 1
+            g.DrawLine(canvas, x_start, y_dot, xb, y_dot, c_ldr_anim)
+            if y_mid != y_dot:
+                g.DrawLine(canvas, xb, y_dot, xb, y_mid, c_ldr_anim)
+            if x_end > xb:
+                g.DrawLine(canvas, xb, y_mid, x_end, y_mid, c_ldr_anim)
 
-    # Re-assert Berteau midpoint & Lane Tech 2x2 square on top of dim leader lines
-    g.DrawLine(canvas, 0, y_berteau, 1, y_berteau, c_berteau)
+    # Re-assert Berteau 2x2 square & Lane Tech 2x2 square on top of dim leader lines,
+    # then draw any unlabeled past-Berteau bus dots cleanly on Western Ave (x=0).
+    _draw_berteau_square()
     _draw_lanetech_square()
+    _draw_past_only_dots()
 
-    # Draw single-pixel bus markers on Western Ave (x=0, or x=2 when sharing the Berteau stop row)
+    # Draw single-pixel bus markers on Western Ave (x=0, or x=2 when sharing either Berteau stop row)
     # and fixed-column ETA / right-aligned countdown text
     for y_dot, (_, b), y_base, (eta_str, cd_str) in zip(dot_ys, positioned, label_baselines, row_strings):
         c_dot, c_eta, c_cd, _ = _get_corridor_colors(b, text_pct=text_pct, leader_pct=leader_pct, gfx=g, colors=cfg_colors, thresholds=cfg_thr)
-        dot_x = 2 if y_dot == y_berteau else 0
+        zone = _get_bus_zone(b, thresholds=cfg_thr)
+        d_scale = _effect_scale(cfg_dot_eff.get(zone, "solid"), anim_now, off_floor=0.12)
+        dot_x = 2 if y_dot in berteau_rows else 0
         canvas.SetPixel(
             dot_x,
             y_dot,
-            int(round(c_dot.red * dot_scale)),
-            int(round(c_dot.green * dot_scale)),
-            int(round(c_dot.blue * dot_scale)),
+            int(round(c_dot.red * d_scale)),
+            int(round(c_dot.green * d_scale)),
+            int(round(c_dot.blue * d_scale)),
         )
 
         # Lane Tech ETA: 1-digit hour at x=10 (colon locked at x=14); 2-digit hour starts at x=6 (lit at 7..8)
@@ -1695,7 +1784,8 @@ def draw_tracker(canvas):
         corr_pct = corridor_brightness
         colors_snap = dict(color_config)
         thr_snap = dict(threshold_config)
-        dot_eff = bus_dot_effect
+        dot_eff_snap = dict(dot_effects)
+        lead_eff_snap = dict(leader_effects)
         sim_hm = demo_clock_hm if demo_mode is not None else None
 
     display_now = _get_demo_now(sim_hm) if sim_hm is not None else now
@@ -1713,7 +1803,8 @@ def draw_tracker(canvas):
             use_gps_pos=gps_on,
             colors=colors_snap,
             thresholds=thr_snap,
-            dot_effect=dot_eff,
+            dot_eff_map=dot_eff_snap,
+            leader_eff_map=lead_eff_snap,
         )
     else:
         draw_classic_tracker(canvas, display_now, preds, has_error, fetch_done, colors=colors_snap)
@@ -1763,7 +1854,8 @@ def _render_web_frame():
         corr_pct = corridor_brightness
         colors_snap = dict(color_config)
         thr_snap = dict(threshold_config)
-        dot_eff = bus_dot_effect
+        dot_eff_snap = dict(dot_effects)
+        lead_eff_snap = dict(leader_effects)
         sim_hm = demo_clock_hm if demo_mode is not None else None
 
     with _mirror_lock:
@@ -1787,7 +1879,8 @@ def _render_web_frame():
                     f_sm_arg=m_sm,
                     colors=colors_snap,
                     thresholds=thr_snap,
-                    dot_effect=dot_eff,
+                    dot_eff_map=dot_eff_snap,
+                    leader_eff_map=lead_eff_snap,
                 )
             else:
                 draw_classic_tracker(
@@ -2132,7 +2225,7 @@ def _resolve_small_font_path():
 
 def main():
     global font, small_font, always_active, demo_mode, demo_label, fetch_error, first_fetch_done
-    global active_provider, display_mode, show_past_eta, use_gps, bus_dot_effect, color_config, threshold_config, panel_brightness, text_brightness, leader_brightness, corridor_brightness
+    global active_provider, display_mode, show_past_eta, use_gps, bus_dot_effect, dot_effects, leader_effects, color_config, threshold_config, panel_brightness, text_brightness, leader_brightness, corridor_brightness
 
     args = _parse_args()
 
@@ -2153,8 +2246,12 @@ def main():
             show_past_eta = user_cfg["show_past_eta"]
         if "use_gps" in user_cfg:
             use_gps = user_cfg["use_gps"]
-        if "bus_dot_effect" in user_cfg:
-            bus_dot_effect = user_cfg["bus_dot_effect"]
+        if "dot_effects" in user_cfg:
+            dot_effects = dict(user_cfg["dot_effects"])
+        elif "bus_dot_effect" in user_cfg:
+            dot_effects = {z: user_cfg["bus_dot_effect"] for z in EFFECT_ZONES}
+        if "leader_effects" in user_cfg:
+            leader_effects = dict(user_cfg["leader_effects"])
         if "colors" in user_cfg:
             color_config = dict(user_cfg["colors"])
         if "thresholds" in user_cfg:

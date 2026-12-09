@@ -379,6 +379,51 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
   .color-item.full {
     grid-column: 1 / -1;
   }
+  .zone-card {
+    grid-column: 1 / -1;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .zone-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+  }
+  .zone-eff-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .zone-eff-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .zone-eff-lbl {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--muted);
+    min-width: 38px;
+  }
+  .seg.compact button {
+    padding: 4px 10px;
+    font-size: 0.72rem;
+  }
+  .card-actions {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
   .color-meta {
     min-width: 0;
   }
@@ -698,19 +743,10 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 
   <section class="card">
     <div class="card-title">
-      <span>Colors &amp; Bus Dot</span>
-      <button type="button" class="mini-btn" id="btnResetColors">Reset Colors</button>
-    </div>
-
-    <div class="control-row">
-      <div>
-        <div class="control-label">Bus Dot Effect</div>
-        <div class="control-sub">Solid, smooth radiating brightness pulse, or flash</div>
-      </div>
-      <div class="seg" role="group" aria-label="Bus dot effect">
-        <button type="button" id="dotSolid" data-dot="solid">Solid</button>
-        <button type="button" id="dotPulse" data-dot="pulse">Pulse</button>
-        <button type="button" id="dotFlash" data-dot="flash">Flash</button>
+      <span>Colors &amp; Effects</span>
+      <div class="card-actions">
+        <button type="button" class="mini-btn" id="btnResetEffects">All Solid</button>
+        <button type="button" class="mini-btn" id="btnResetColors">Reset Colors</button>
       </div>
     </div>
 
@@ -723,26 +759,131 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         <span class="color-meta"><div class="color-name">Berteau Stop</div><div class="color-hex" id="hex_berteau">#1eafff</div></span>
         <input type="color" id="col_berteau" data-color="berteau" value="#1eafff">
       </label>
-      <label class="color-item full">
-        <span class="color-meta"><div class="color-name" id="lbl_leader_wait">Wait (≥8m)</div><div class="color-hex" id="hex_leader_wait">#e1ebff</div></span>
-        <input type="color" id="col_leader_wait" data-color="leader_wait" value="#e1ebff">
-      </label>
-      <label class="color-item full">
-        <span class="color-meta"><div class="color-name" id="lbl_leader_leave">Leave (4–7m)</div><div class="color-hex" id="hex_leader_leave">#00ff32</div></span>
-        <input type="color" id="col_leader_leave" data-color="leader_leave" value="#00ff32">
-      </label>
-      <label class="color-item full">
-        <span class="color-meta"><div class="color-name" id="lbl_leader_hurry">Hurry (2–3m)</div><div class="color-hex" id="hex_leader_hurry">#ff8700</div></span>
-        <input type="color" id="col_leader_hurry" data-color="leader_hurry" value="#ff8700">
-      </label>
-      <label class="color-item full">
-        <span class="color-meta"><div class="color-name" id="lbl_leader_now">Now (≤1m)</div><div class="color-hex" id="hex_leader_now">#ff2323</div></span>
-        <input type="color" id="col_leader_now" data-color="leader_now" value="#ff2323">
-      </label>
-      <label class="color-item full">
-        <span class="color-meta"><div class="color-name">Past-Berteau</div><div class="color-hex" id="hex_past_leader">#1eafff</div></span>
-        <input type="color" id="col_past_leader" data-color="past_leader" value="#1eafff">
-      </label>
+
+      <div class="zone-card">
+        <label class="zone-head">
+          <span class="color-meta"><div class="color-name" id="lbl_leader_wait">Wait (≥8m)</div><div class="color-hex" id="hex_leader_wait">#e1ebff</div></span>
+          <input type="color" id="col_leader_wait" data-color="leader_wait" value="#e1ebff">
+        </label>
+        <div class="zone-eff-rows">
+          <div class="zone-eff-row">
+            <span class="zone-eff-lbl">Dot</span>
+            <div class="seg compact" role="group" aria-label="Wait dot effect">
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="wait" data-eff-val="solid">Solid</button>
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="wait" data-eff-val="pulse">Pulse</button>
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="wait" data-eff-val="flash">Flash</button>
+            </div>
+          </div>
+          <div class="zone-eff-row">
+            <span class="zone-eff-lbl">Lead</span>
+            <div class="seg compact" role="group" aria-label="Wait lead effect">
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="wait" data-eff-val="solid">Solid</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="wait" data-eff-val="pulse">Pulse</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="wait" data-eff-val="flash">Flash</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="zone-card">
+        <label class="zone-head">
+          <span class="color-meta"><div class="color-name" id="lbl_leader_leave">Leave (4–7m)</div><div class="color-hex" id="hex_leader_leave">#00ff32</div></span>
+          <input type="color" id="col_leader_leave" data-color="leader_leave" value="#00ff32">
+        </label>
+        <div class="zone-eff-rows">
+          <div class="zone-eff-row">
+            <span class="zone-eff-lbl">Dot</span>
+            <div class="seg compact" role="group" aria-label="Leave dot effect">
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="leave" data-eff-val="solid">Solid</button>
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="leave" data-eff-val="pulse">Pulse</button>
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="leave" data-eff-val="flash">Flash</button>
+            </div>
+          </div>
+          <div class="zone-eff-row">
+            <span class="zone-eff-lbl">Lead</span>
+            <div class="seg compact" role="group" aria-label="Leave lead effect">
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="leave" data-eff-val="solid">Solid</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="leave" data-eff-val="pulse">Pulse</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="leave" data-eff-val="flash">Flash</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="zone-card">
+        <label class="zone-head">
+          <span class="color-meta"><div class="color-name" id="lbl_leader_hurry">Hurry (2–3m)</div><div class="color-hex" id="hex_leader_hurry">#ff8700</div></span>
+          <input type="color" id="col_leader_hurry" data-color="leader_hurry" value="#ff8700">
+        </label>
+        <div class="zone-eff-rows">
+          <div class="zone-eff-row">
+            <span class="zone-eff-lbl">Dot</span>
+            <div class="seg compact" role="group" aria-label="Hurry dot effect">
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="hurry" data-eff-val="solid">Solid</button>
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="hurry" data-eff-val="pulse">Pulse</button>
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="hurry" data-eff-val="flash">Flash</button>
+            </div>
+          </div>
+          <div class="zone-eff-row">
+            <span class="zone-eff-lbl">Lead</span>
+            <div class="seg compact" role="group" aria-label="Hurry lead effect">
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="hurry" data-eff-val="solid">Solid</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="hurry" data-eff-val="pulse">Pulse</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="hurry" data-eff-val="flash">Flash</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="zone-card">
+        <label class="zone-head">
+          <span class="color-meta"><div class="color-name" id="lbl_leader_now">Now (≤1m)</div><div class="color-hex" id="hex_leader_now">#ff2323</div></span>
+          <input type="color" id="col_leader_now" data-color="leader_now" value="#ff2323">
+        </label>
+        <div class="zone-eff-rows">
+          <div class="zone-eff-row">
+            <span class="zone-eff-lbl">Dot</span>
+            <div class="seg compact" role="group" aria-label="Now dot effect">
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="now" data-eff-val="solid">Solid</button>
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="now" data-eff-val="pulse">Pulse</button>
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="now" data-eff-val="flash">Flash</button>
+            </div>
+          </div>
+          <div class="zone-eff-row">
+            <span class="zone-eff-lbl">Lead</span>
+            <div class="seg compact" role="group" aria-label="Now lead effect">
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="now" data-eff-val="solid">Solid</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="now" data-eff-val="pulse">Pulse</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="now" data-eff-val="flash">Flash</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="zone-card">
+        <label class="zone-head">
+          <span class="color-meta"><div class="color-name">Past-Berteau</div><div class="color-hex" id="hex_past_leader">#1eafff</div></span>
+          <input type="color" id="col_past_leader" data-color="past_leader" value="#1eafff">
+        </label>
+        <div class="zone-eff-rows">
+          <div class="zone-eff-row">
+            <span class="zone-eff-lbl">Dot</span>
+            <div class="seg compact" role="group" aria-label="Past-Berteau dot effect">
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="past" data-eff-val="solid">Solid</button>
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="past" data-eff-val="pulse">Pulse</button>
+              <button type="button" data-eff-kind="dot_effects" data-eff-zone="past" data-eff-val="flash">Flash</button>
+            </div>
+          </div>
+          <div class="zone-eff-row">
+            <span class="zone-eff-lbl">Lead</span>
+            <div class="seg compact" role="group" aria-label="Past-Berteau lead effect">
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="past" data-eff-val="solid">Solid</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="past" data-eff-val="pulse">Pulse</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="past" data-eff-val="flash">Flash</button>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -841,6 +982,15 @@ function isDirty(s) {
     const sv = savedThr[k] !== undefined ? savedThr[k] : defThr[k];
     return sv !== curThr[k];
   });
+  const effZones = ["wait", "leave", "hurry", "now", "past"];
+  const savedDotEff = c.dot_effects || {};
+  const curDotEff = s.dot_effects || {};
+  const savedLeadEff = c.leader_effects || {};
+  const curLeadEff = s.leader_effects || {};
+  const effChanged = effZones.some((z) =>
+    (savedDotEff[z] || "solid") !== (curDotEff[z] || "solid") ||
+    (savedLeadEff[z] || "solid") !== (curLeadEff[z] || "solid")
+  );
   return (
     c.brightness !== s.brightness ||
     c.text_brightness !== s.text_brightness ||
@@ -849,7 +999,7 @@ function isDirty(s) {
     c.display_mode !== s.display_mode ||
     Boolean(c.show_past_eta) !== Boolean(s.show_past_eta) ||
     Boolean(c.use_gps) !== Boolean(s.use_gps) ||
-    (c.bus_dot_effect || "solid") !== (s.bus_dot_effect || "solid") ||
+    effChanged ||
     colorsChanged ||
     thrChanged ||
     (c.provider && s.provider && c.provider !== "auto" && c.provider !== s.provider)
@@ -933,11 +1083,18 @@ function applyState(s) {
   $("posGps").classList.toggle("active", Boolean(s.use_gps));
   $("posEta").classList.toggle("active", !s.use_gps);
 
-  const eff = s.bus_dot_effect || "solid";
-  $("dotSolid").classList.toggle("active", eff === "solid");
-  $("dotPulse").classList.toggle("active", eff === "pulse");
-  $("dotFlash").classList.toggle("active", eff === "flash");
-  syncFramePollRate(eff);
+  const dotEff = s.dot_effects || {};
+  const leadEff = s.leader_effects || {};
+  document.querySelectorAll("[data-eff-kind]").forEach((el) => {
+    const kind = el.dataset.effKind;
+    const zone = el.dataset.effZone;
+    const val = el.dataset.effVal;
+    const cur = (kind === "dot_effects" ? dotEff[zone] : leadEff[zone]) || "solid";
+    el.classList.toggle("active", cur === val);
+  });
+  const hasAnim = Object.values(dotEff).some((v) => v && v !== "solid") ||
+                  Object.values(leadEff).some((v) => v && v !== "solid");
+  syncFramePollRate(hasAnim ? "anim" : "solid");
 
   if (s.thresholds) {
     const n = s.thresholds.now_max;
@@ -1153,9 +1310,18 @@ document.querySelectorAll("[data-past]").forEach((el) => {
 document.querySelectorAll("[data-gps]").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { use_gps: el.dataset.gps === "true" }));
 });
-document.querySelectorAll("[data-dot]").forEach((el) => {
-  el.addEventListener("click", () => postJson("/api/settings", { bus_dot_effect: el.dataset.dot }));
+document.querySelectorAll("[data-eff-kind]").forEach((el) => {
+  el.addEventListener("click", () => {
+    const kind = el.dataset.effKind;
+    const zone = el.dataset.effZone;
+    const val = el.dataset.effVal;
+    const body = {};
+    body[kind] = {};
+    body[kind][zone] = val;
+    postJson("/api/settings", body).catch(console.error);
+  });
 });
+$("btnResetEffects").addEventListener("click", () => postJson("/api/settings", { reset_effects: true }));
 let colorTimer = null;
 document.querySelectorAll("[data-color]").forEach((el) => {
   el.addEventListener("input", () => {
