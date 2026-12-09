@@ -78,6 +78,8 @@ DEFAULT_CORRIDOR_BRIGHTNESS = max(0, min(100, int(os.environ.get("CTA_CORRIDOR_B
 CORRIDOR_ROAD_BASE = (169, 195, 255)  # Cool slate road color (matches original ~(45,52,68) at 25%)
 DEFAULT_BUS_DOT_EFFECT = "solid"
 VALID_EFFECTS = ("solid", "pulse", "flash")
+VALID_DOT_EFFECTS = VALID_EFFECTS
+VALID_LEADER_EFFECTS = ("solid", "pulse", "flash", "chase_right", "chase_left")
 VALID_BUS_DOT_EFFECTS = VALID_EFFECTS
 EFFECT_ZONES = ("wait", "leave", "hurry", "now", "past")
 DEFAULT_DOT_EFFECTS = {z: "solid" for z in EFFECT_ZONES}
@@ -139,13 +141,13 @@ def _normalize_thresholds(raw, base=None):
     l = max(h + 1, min(30, int(cur["leave_max"])))
     return {"now_max": n, "hurry_max": h, "leave_max": l}
 
-def _normalize_zone_effects(raw, base=None):
-    """Validate per-zone effect map ('wait', 'leave', 'hurry', 'now', 'past' -> 'solid'|'pulse'|'flash')."""
+def _normalize_zone_effects(raw, base=None, valid=VALID_DOT_EFFECTS):
+    """Validate per-zone effect map ('wait', 'leave', 'hurry', 'now', 'past')."""
     out = dict(base if base is not None else DEFAULT_DOT_EFFECTS)
     if isinstance(raw, dict):
         for z in EFFECT_ZONES:
             val = raw.get(z)
-            if isinstance(val, str) and val.strip().lower() in VALID_EFFECTS:
+            if isinstance(val, str) and val.strip().lower() in valid:
                 out[z] = val.strip().lower()
     return out
 
@@ -282,12 +284,12 @@ def _normalize_config(raw, migrate_legacy=False):
     if isinstance(raw.get("use_gps"), bool):
         cfg["use_gps"] = raw["use_gps"]
     if isinstance(raw.get("dot_effects"), dict):
-        cfg["dot_effects"] = _normalize_zone_effects(raw["dot_effects"])
-    elif raw.get("bus_dot_effect") in VALID_EFFECTS:
+        cfg["dot_effects"] = _normalize_zone_effects(raw["dot_effects"], valid=VALID_DOT_EFFECTS)
+    elif raw.get("bus_dot_effect") in VALID_DOT_EFFECTS:
         # Backward compatibility with legacy single global bus_dot_effect
         cfg["dot_effects"] = {z: raw["bus_dot_effect"] for z in EFFECT_ZONES}
     if isinstance(raw.get("leader_effects"), dict):
-        cfg["leader_effects"] = _normalize_zone_effects(raw["leader_effects"])
+        cfg["leader_effects"] = _normalize_zone_effects(raw["leader_effects"], valid=VALID_LEADER_EFFECTS)
     if isinstance(raw.get("colors"), dict):
         cfg["colors"] = _normalize_colors(raw["colors"], migrate_legacy=migrate_legacy)
     if isinstance(raw.get("thresholds"), dict):
@@ -737,9 +739,9 @@ def _apply_settings_locked(data):
         bus_dot_effect = data["bus_dot_effect"]
         dot_effects = {z: bus_dot_effect for z in EFFECT_ZONES}
     if isinstance(data.get("dot_effects"), dict):
-        dot_effects = _normalize_zone_effects(data["dot_effects"], base=dot_effects)
+        dot_effects = _normalize_zone_effects(data["dot_effects"], base=dot_effects, valid=VALID_DOT_EFFECTS)
     if isinstance(data.get("leader_effects"), dict):
-        leader_effects = _normalize_zone_effects(data["leader_effects"], base=leader_effects)
+        leader_effects = _normalize_zone_effects(data["leader_effects"], base=leader_effects, valid=VALID_LEADER_EFFECTS)
     if data.get("reset_effects"):
         dot_effects = dict(DEFAULT_DOT_EFFECTS)
         leader_effects = dict(DEFAULT_LEADER_EFFECTS)
@@ -1184,6 +1186,32 @@ def _effect_scale(effect, now_ts, off_floor=0.12):
         return 1.0 if (now_ts % 1.0) < 0.6 else off_floor
     return 1.0
 
+def _build_leader_pixels(x_start, y_dot, xb, y_mid, x_end):
+    """Return ordered (x, y) pixel path along an H-V-H leader from bus dot (left) to ETA (right)."""
+    pts = []
+    if xb >= x_start:
+        for x in range(x_start, xb + 1):
+            pts.append((x, y_dot))
+    if y_mid != y_dot:
+        step = 1 if y_mid > y_dot else -1
+        for y in range(y_dot + step, y_mid + step, step):
+            pts.append((xb, y))
+    if x_end > xb:
+        for x in range(xb + 1, x_end + 1):
+            pts.append((x, y_mid))
+    return pts
+
+def _chase_pixel_scale(idx, now_ts, direction="right", period=5.0, speed=5.5, base=0.30):
+    """Return smooth chasing brightness multiplier in [base, 1.0] for pixel idx along a lead line."""
+    pos = (now_ts * speed) % period
+    d = ((pos - idx) % period) if direction == "right" else ((pos + idx) % period)
+    if d <= 1.6:
+        return base + (1.0 - base) * (1.0 - d / 1.6)
+    if d >= period - 0.6:
+        t = (d - (period - 0.6)) / 0.6
+        return base + (1.0 - base) * t
+    return base
+
 def _get_bus_zone(bus_entry, thresholds=None):
     """Return urgency zone key ('past', 'now', 'hurry', 'leave', or 'wait') for a bus entry."""
     if bus_entry.get("past_origin"):
@@ -1616,7 +1644,7 @@ def draw_corridor_tracker(
         eta_str, _ = row_strings[idx]
         _, _, _, c_leader = _get_corridor_colors(b, text_pct=text_pct, leader_pct=leader_pct, gfx=g, colors=cfg_colors, thresholds=cfg_thr)
         zone = _get_bus_zone(b, thresholds=cfg_thr)
-        lead_scale = _effect_scale(cfg_lead_eff.get(zone, "solid"), anim_now, off_floor=0.0)
+        lead_eff = cfg_lead_eff.get(zone, "solid")
         if len(eta_str) >= 5:
             # 2-digit hour (10-12): leading '1' leftmost lit pixel at x=7 -> 1px dark buffer at x=6, x_end = 5
             xb = min(5, x_bend)
@@ -1626,18 +1654,32 @@ def draw_corridor_tracker(
             xb = x_bend
             x_end = 9 if eta_str[0] == "1" else 8
 
-        if lead_scale > 0.0:
-            c_ldr_anim = g.Color(
-                int(round(c_leader.red * lead_scale)),
-                int(round(c_leader.green * lead_scale)),
-                int(round(c_leader.blue * lead_scale)),
-            )
-            x_start = 2 if y_dot in berteau_rows else 1
-            g.DrawLine(canvas, x_start, y_dot, xb, y_dot, c_ldr_anim)
-            if y_mid != y_dot:
-                g.DrawLine(canvas, xb, y_dot, xb, y_mid, c_ldr_anim)
-            if x_end > xb:
-                g.DrawLine(canvas, xb, y_mid, x_end, y_mid, c_ldr_anim)
+        x_start = 2 if y_dot in berteau_rows else 1
+        if lead_eff in ("chase_right", "chase_left"):
+            direction = "right" if lead_eff == "chase_right" else "left"
+            pts = _build_leader_pixels(x_start, y_dot, xb, y_mid, x_end)
+            for p_idx, (px, py) in enumerate(pts):
+                s = _chase_pixel_scale(p_idx, anim_now, direction=direction)
+                canvas.SetPixel(
+                    px,
+                    py,
+                    int(round(c_leader.red * s)),
+                    int(round(c_leader.green * s)),
+                    int(round(c_leader.blue * s)),
+                )
+        else:
+            lead_scale = _effect_scale(lead_eff, anim_now, off_floor=0.0)
+            if lead_scale > 0.0:
+                c_ldr_anim = g.Color(
+                    int(round(c_leader.red * lead_scale)),
+                    int(round(c_leader.green * lead_scale)),
+                    int(round(c_leader.blue * lead_scale)),
+                )
+                g.DrawLine(canvas, x_start, y_dot, xb, y_dot, c_ldr_anim)
+                if y_mid != y_dot:
+                    g.DrawLine(canvas, xb, y_dot, xb, y_mid, c_ldr_anim)
+                if x_end > xb:
+                    g.DrawLine(canvas, xb, y_mid, x_end, y_mid, c_ldr_anim)
 
     # Re-assert Berteau 2x2 square & Lane Tech 2x2 square on top of dim leader lines,
     # then draw any unlabeled past-Berteau bus dots cleanly on Western Ave (x=0).

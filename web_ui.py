@@ -415,9 +415,13 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     color: var(--muted);
     min-width: 38px;
   }
+  .seg.compact {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
   .seg.compact button {
-    padding: 4px 10px;
-    font-size: 0.72rem;
+    padding: 4px 7px;
+    font-size: 0.7rem;
   }
   .card-actions {
     display: flex;
@@ -780,6 +784,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="wait" data-eff-val="solid">Solid</button>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="wait" data-eff-val="pulse">Pulse</button>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="wait" data-eff-val="flash">Flash</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="wait" data-eff-val="chase_right" aria-label="Chase right">Chase →</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="wait" data-eff-val="chase_left" aria-label="Chase left">← Chase</button>
             </div>
           </div>
         </div>
@@ -805,6 +811,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="leave" data-eff-val="solid">Solid</button>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="leave" data-eff-val="pulse">Pulse</button>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="leave" data-eff-val="flash">Flash</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="leave" data-eff-val="chase_right" aria-label="Chase right">Chase →</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="leave" data-eff-val="chase_left" aria-label="Chase left">← Chase</button>
             </div>
           </div>
         </div>
@@ -830,6 +838,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="hurry" data-eff-val="solid">Solid</button>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="hurry" data-eff-val="pulse">Pulse</button>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="hurry" data-eff-val="flash">Flash</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="hurry" data-eff-val="chase_right" aria-label="Chase right">Chase →</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="hurry" data-eff-val="chase_left" aria-label="Chase left">← Chase</button>
             </div>
           </div>
         </div>
@@ -855,6 +865,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="now" data-eff-val="solid">Solid</button>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="now" data-eff-val="pulse">Pulse</button>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="now" data-eff-val="flash">Flash</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="now" data-eff-val="chase_right" aria-label="Chase right">Chase →</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="now" data-eff-val="chase_left" aria-label="Chase left">← Chase</button>
             </div>
           </div>
         </div>
@@ -880,6 +892,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="past" data-eff-val="solid">Solid</button>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="past" data-eff-val="pulse">Pulse</button>
               <button type="button" data-eff-kind="leader_effects" data-eff-zone="past" data-eff-val="flash">Flash</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="past" data-eff-val="chase_right" aria-label="Chase right">Chase →</button>
+              <button type="button" data-eff-kind="leader_effects" data-eff-zone="past" data-eff-val="chase_left" aria-label="Chase left">← Chase</button>
             </div>
           </div>
         </div>
@@ -1490,7 +1504,7 @@ document.addEventListener("visibilitychange", () => {
 let frameIntervalId = null;
 let framePollMs = 500;
 function syncFramePollRate(eff) {
-  const desired = (eff && eff !== "solid") ? 200 : 500;
+  const desired = (eff && eff !== "solid") ? 150 : 500;
   if (desired !== framePollMs || !frameIntervalId) {
     framePollMs = desired;
     if (frameIntervalId) clearInterval(frameIntervalId);
