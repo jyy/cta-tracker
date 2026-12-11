@@ -4,6 +4,8 @@ import base64
 from collections import deque
 import math
 import re
+import socket
+import struct
 import time
 import json
 import sys
@@ -11,6 +13,7 @@ import os
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 try:
     import pwd
@@ -72,6 +75,7 @@ STOP_ID = os.environ.get("CTA_STOP_ID")
 DEST_STOP_ID = os.environ.get("CTA_DEST_STOP_ID") or ("8195" if STOP_ID == "8189" or not STOP_ID else "")
 DISPLAY_MODE_DEFAULT = os.environ.get("CTA_DISPLAY_MODE", "corridor").strip().lower()
 DEFAULT_BRIGHTNESS = max(5, min(100, int(os.environ.get("CTA_BRIGHTNESS", "45"))))
+DEFAULT_AMOLED_BRIGHTNESS = max(5, min(100, int(os.environ.get("CTA_AMOLED_BRIGHTNESS", "65"))))
 DEFAULT_TEXT_BRIGHTNESS = max(30, min(100, int(os.environ.get("CTA_TEXT_BRIGHTNESS", "75"))))
 DEFAULT_LEADER_BRIGHTNESS = max(10, min(100, int(os.environ.get("CTA_LEADER_BRIGHTNESS", "35"))))
 DEFAULT_CORRIDOR_BRIGHTNESS = max(0, min(100, int(os.environ.get("CTA_CORRIDOR_BRIGHTNESS", "25"))))
@@ -174,6 +178,7 @@ display_mode = DISPLAY_MODE_DEFAULT if DISPLAY_MODE_DEFAULT in ("corridor", "cla
 show_past_eta = os.environ.get("CTA_SHOW_PAST_ETA", "1").lower() not in ("0", "false", "no")
 use_gps = os.environ.get("CTA_USE_GPS", "0").lower() in ("1", "true", "yes")
 panel_brightness = DEFAULT_BRIGHTNESS
+amoled_brightness = DEFAULT_AMOLED_BRIGHTNESS
 text_brightness = DEFAULT_TEXT_BRIGHTNESS
 leader_brightness = DEFAULT_LEADER_BRIGHTNESS
 corridor_brightness = DEFAULT_CORRIDOR_BRIGHTNESS
@@ -260,6 +265,11 @@ def _normalize_config(raw, migrate_legacy=False):
     if "brightness" in raw:
         try:
             cfg["brightness"] = max(5, min(100, int(raw["brightness"])))
+        except (TypeError, ValueError):
+            pass
+    if "amoled_brightness" in raw:
+        try:
+            cfg["amoled_brightness"] = max(5, min(100, int(raw["amoled_brightness"])))
         except (TypeError, ValueError):
             pass
     if "text_brightness" in raw:
@@ -588,6 +598,7 @@ def fetch_cta_data():
                 was_err = consecutive_fetch_errors > 0 or fetch_error
                 consecutive_fetch_errors = 0
                 _update_predictions_locked(parsed_buses)
+                _notify_mirror_streams()
                 parts = []
                 gps_n = 0
                 pre_n = 0
@@ -642,6 +653,7 @@ def _available_providers():
 def _current_persisted_dict_locked():
     return {
         "brightness": int(panel_brightness),
+        "amoled_brightness": int(amoled_brightness),
         "text_brightness": int(text_brightness),
         "leader_brightness": int(leader_brightness),
         "corridor_brightness": int(corridor_brightness),
@@ -701,6 +713,7 @@ def _build_state_payload_locked():
         "thresholds": dict(threshold_config),
         "default_thresholds": dict(DEFAULT_THRESHOLDS),
         "brightness": int(panel_brightness),
+        "amoled_brightness": int(amoled_brightness),
         "text_brightness": int(text_brightness),
         "leader_brightness": int(leader_brightness),
         "corridor_brightness": int(corridor_brightness),
@@ -720,11 +733,13 @@ def _build_state_payload_locked():
 
 def _apply_settings_locked(data):
     """Apply live settings updates under state_lock. Returns optional subtitle update string."""
-    global panel_brightness, text_brightness, leader_brightness, corridor_brightness, display_mode, show_past_eta, use_gps, bus_dot_effect, dot_effects, leader_effects, color_config, threshold_config, active_provider
+    global panel_brightness, amoled_brightness, text_brightness, leader_brightness, corridor_brightness, display_mode, show_past_eta, use_gps, bus_dot_effect, dot_effects, leader_effects, color_config, threshold_config, active_provider
     global demo_mode, demo_clock_hm, demo_active_preset, demo_diag_state, demo_label, force_sleep, last_wakeup_time
 
     if "brightness" in data and data["brightness"] is not None:
         panel_brightness = max(5, min(100, int(data["brightness"])))
+    if "amoled_brightness" in data and data["amoled_brightness"] is not None:
+        amoled_brightness = max(5, min(100, int(data["amoled_brightness"])))
     if "text_brightness" in data and data["text_brightness"] is not None:
         text_brightness = max(30, min(100, int(data["text_brightness"])))
     if "leader_brightness" in data and data["leader_brightness"] is not None:
@@ -956,6 +971,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
             self.send_header("Content-type", "text/plain")
             self.end_headers()
             self.wfile.write(b"Woke up for 10 minutes")
+            _notify_mirror_streams()
             log_event("INFO", "Woke up for 10 minutes via /wakeup")
             return
 
@@ -965,6 +981,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
                 prov_name = "demo" if demo_mode is not None else (active_provider.name if active_provider else "none")
                 view_name = display_mode
                 bright = int(panel_brightness)
+                a_bright = int(amoled_brightness)
                 t_bright = int(text_brightness)
                 l_bright = int(leader_brightness)
                 c_bright = int(corridor_brightness)
@@ -976,6 +993,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
                 "provider": prov_name,
                 "display_mode": view_name,
                 "brightness": bright,
+                "amoled_brightness": a_bright,
                 "text_brightness": t_bright,
                 "leader_brightness": l_bright,
                 "corridor_brightness": c_bright,
@@ -998,6 +1016,71 @@ class WakeupHandler(BaseHTTPRequestHandler):
                 self._send_json(500, {"error": str(e)})
             return
 
+        if path == "/api/frame.bin":
+            try:
+                packet = _pack_binary_frame(*_render_mirror_frame_raw())
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(packet)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(packet)
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+            return
+
+        if path == "/api/stream.bin":
+            if not _stream_slots.acquire(blocking=False):
+                self._send_json(503, {"error": "Too many active mirror streams"})
+                return
+            try:
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                qs = parse_qs(urlparse(self.path).query)
+                max_fps = 20.0
+                if "fps" in qs:
+                    try:
+                        max_fps = max(1.0, min(25.0, float(qs["fps"][0])))
+                    except (TypeError, ValueError):
+                        pass
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+
+                while True:
+                    t0 = time.monotonic()
+                    with _stream_cond:
+                        gen_before = _stream_gen
+                    active, has_anim, a_bright, p_bright, raw = _render_mirror_frame_raw()
+                    packet = _pack_binary_frame(active, has_anim, a_bright, p_bright, raw)
+                    self.wfile.write(packet)
+                    self.wfile.flush()
+
+                    # Auto-pace: 20 FPS when animated, 2 FPS when solid, 1 FPS heartbeat when sleeping
+                    if not active:
+                        target_dt = 1.0
+                    elif has_anim:
+                        target_dt = 1.0 / max_fps
+                    else:
+                        target_dt = max(0.5, 1.0 / max_fps)
+
+                    rem = target_dt - (time.monotonic() - t0)
+                    if rem > 0:
+                        with _stream_cond:
+                            if _stream_gen == gen_before:
+                                _stream_cond.wait(timeout=rem)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                _stream_slots.release()
+            return
+
         self.send_response(404)
         self.end_headers()
 
@@ -1014,6 +1097,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
                 with state_lock:
                     sub_label = _apply_settings_locked(data)
                     payload = _build_state_payload_locked()
+                _notify_mirror_streams()
                 _update_emulator_subtitle(sub_label)
                 self._send_json(200, payload)
             except Exception as e:
@@ -1029,6 +1113,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
                     _step_auto_demo()
                 with state_lock:
                     payload = _build_state_payload_locked()
+                _notify_mirror_streams()
                 _update_emulator_subtitle(sub_label)
                 self._send_json(200, payload)
             except Exception as e:
@@ -1071,6 +1156,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
                     else:
                         sub_label = demo_label or "Live"
                     payload = _build_state_payload_locked()
+                _notify_mirror_streams()
                 _update_emulator_subtitle(sub_label)
                 self._send_json(200, payload)
             except Exception as e:
@@ -1082,7 +1168,7 @@ class WakeupHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         # Some HTTP switches (and health checks) send HEAD instead of GET.
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/wakeup", "/status", "/api/state", "/api/frame"):
+        if path in ("/", "/wakeup", "/status", "/api/state", "/api/frame", "/api/frame.bin", "/api/stream.bin"):
             self.send_response(200)
         else:
             self.send_response(404)
@@ -1852,7 +1938,17 @@ def draw_tracker(canvas):
         draw_classic_tracker(canvas, display_now, preds, has_error, fetch_done, colors=colors_snap)
 
 _mirror_lock = threading.Lock()
-_mirror_ctx = None  # Lazy (FrameCanvas, graphics, font_lg, font_sm) for Web UI live preview
+_mirror_ctx = None  # Lazy (FrameCanvas, graphics, font_lg, font_sm) for Web UI & ESP32 mirror
+_stream_slots = threading.BoundedSemaphore(4)
+_stream_cond = threading.Condition()
+_stream_gen = 0
+
+def _notify_mirror_streams():
+    """Wake any sleeping /api/stream.bin clients immediately on settings/state change."""
+    global _stream_gen
+    with _stream_cond:
+        _stream_gen += 1
+        _stream_cond.notify_all()
 
 def _get_mirror_ctx():
     global _mirror_ctx
@@ -1866,12 +1962,37 @@ def _get_mirror_ctx():
     _mirror_ctx = (_MirrorCanvas(32, 32), _mirror_gfx, f_lg, f_sm)
     return _mirror_ctx
 
-def _render_web_frame():
-    """Render current 32x32 LED matrix frame on demand into base64 RGB for the Web UI."""
+def _pack_binary_frame(active, has_anim, amoled_bright, panel_bright, raw_bytes):
+    """Pack an 8-byte header + optional 3072-byte RGB888 payload for ESP32 /api/frame.bin & /api/stream.bin.
+
+    Header layout (big-endian):
+      [0..1] 'CT' magic (0x43, 0x54)
+      [2]    version (1)
+      [3]    flags: bit0 = active_hours, bit1 = has_animation
+      [4]    amoled_brightness (5..100)
+      [5]    panel_brightness  (5..100)
+      [6..7] uint16 payload_len (0 when sleeping, 3072 = 32*32*3 RGB888 when awake)
+    """
+    flags = (0x01 if active else 0) | (0x02 if has_anim else 0)
+    payload = raw_bytes if active else b""
+    hdr = struct.pack(
+        ">2sBBBBH",
+        b"CT",
+        1,
+        flags,
+        max(5, min(100, int(amoled_bright))),
+        max(5, min(100, int(panel_bright))),
+        len(payload),
+    )
+    return hdr + payload
+
+def _render_mirror_frame_raw():
+    """Render current 32x32 frame into raw RGB888 bytes and metadata for Web UI & ESP32 mirror."""
     now = datetime.now()
     with state_lock:
         active = is_active_hours(now_dt=now)
-        bright = int(panel_brightness)
+        p_bright = int(panel_brightness)
+        a_bright = int(amoled_brightness)
         preds = list(predictions)
         now_ts = now.timestamp()
         gps_on = use_gps
@@ -1900,41 +2021,47 @@ def _render_web_frame():
         lead_eff_snap = dict(leader_effects)
         sim_hm = demo_clock_hm if demo_mode is not None else None
 
+    has_anim = active and mode == "corridor" and (
+        any(v != "solid" for v in dot_eff_snap.values())
+        or any(v != "solid" for v in lead_eff_snap.values())
+    )
+    if not active:
+        return False, False, a_bright, p_bright, b""
+
     with _mirror_lock:
         m_canvas, m_gfx, m_lg, m_sm = _get_mirror_ctx()
         m_canvas.Clear()
-        if active:
-            display_now = _get_demo_now(sim_hm) if sim_hm is not None else now
-            if mode == "corridor":
-                draw_corridor_tracker(
-                    m_canvas,
-                    display_now,
-                    corridor_list,
-                    has_error,
-                    fetch_done,
-                    include_past_eta=past_eta,
-                    text_pct=txt_pct,
-                    leader_pct=ldr_pct,
-                    corridor_pct=corr_pct,
-                    use_gps_pos=gps_on,
-                    gfx=m_gfx,
-                    f_sm_arg=m_sm,
-                    colors=colors_snap,
-                    thresholds=thr_snap,
-                    dot_eff_map=dot_eff_snap,
-                    leader_eff_map=lead_eff_snap,
-                )
-            else:
-                draw_classic_tracker(
-                    m_canvas,
-                    display_now,
-                    preds,
-                    has_error,
-                    fetch_done,
-                    gfx=m_gfx,
-                    f_lg=m_lg,
-                    colors=colors_snap,
-                )
+        display_now = _get_demo_now(sim_hm) if sim_hm is not None else now
+        if mode == "corridor":
+            draw_corridor_tracker(
+                m_canvas,
+                display_now,
+                corridor_list,
+                has_error,
+                fetch_done,
+                include_past_eta=past_eta,
+                text_pct=txt_pct,
+                leader_pct=ldr_pct,
+                corridor_pct=corr_pct,
+                use_gps_pos=gps_on,
+                gfx=m_gfx,
+                f_sm_arg=m_sm,
+                colors=colors_snap,
+                thresholds=thr_snap,
+                dot_eff_map=dot_eff_snap,
+                leader_eff_map=lead_eff_snap,
+            )
+        else:
+            draw_classic_tracker(
+                m_canvas,
+                display_now,
+                preds,
+                has_error,
+                fetch_done,
+                gfx=m_gfx,
+                f_lg=m_lg,
+                colors=colors_snap,
+            )
 
         raw = bytearray(32 * 32 * 3)
         idx = 0
@@ -1944,12 +2071,20 @@ def _render_web_frame():
             raw[idx + 2] = b
             idx += 3
 
+    return True, has_anim, a_bright, p_bright, bytes(raw)
+
+def _render_web_frame():
+    """Render current 32x32 LED matrix frame on demand into base64 RGB for the Web UI."""
+    active, _, a_bright, p_bright, raw = _render_mirror_frame_raw()
+    if not active:
+        raw = bytes(32 * 32 * 3)
     return {
         "w": 32,
         "h": 32,
-        "brightness": bright,
+        "brightness": p_bright,
+        "amoled_brightness": a_bright,
         "active_hours": active,
-        "rgb_b64": base64.b64encode(bytes(raw)).decode("ascii"),
+        "rgb_b64": base64.b64encode(raw).decode("ascii"),
     }
 
 # Presets define (spec_list, label, (demo_hour, demo_minute)) so morning single-digit hours
@@ -2166,6 +2301,12 @@ def _parse_args(argv=None):
         help="LED matrix panel PWM brightness 5-100 (default: 45 or saved config)",
     )
     parser.add_argument(
+        "--amoled-brightness",
+        type=int,
+        default=None,
+        help="ESP32 AMOLED mirror brightness 5-100 (default: 65 or saved config)",
+    )
+    parser.add_argument(
         "--text-brightness",
         type=int,
         default=None,
@@ -2267,7 +2408,7 @@ def _resolve_small_font_path():
 
 def main():
     global font, small_font, always_active, demo_mode, demo_label, fetch_error, first_fetch_done
-    global active_provider, display_mode, show_past_eta, use_gps, bus_dot_effect, dot_effects, leader_effects, color_config, threshold_config, panel_brightness, text_brightness, leader_brightness, corridor_brightness
+    global active_provider, display_mode, show_past_eta, use_gps, bus_dot_effect, dot_effects, leader_effects, color_config, threshold_config, panel_brightness, amoled_brightness, text_brightness, leader_brightness, corridor_brightness
 
     args = _parse_args()
 
@@ -2276,6 +2417,8 @@ def main():
     if cfg_exists:
         if "brightness" in user_cfg:
             panel_brightness = user_cfg["brightness"]
+        if "amoled_brightness" in user_cfg:
+            amoled_brightness = user_cfg["amoled_brightness"]
         if "text_brightness" in user_cfg:
             text_brightness = user_cfg["text_brightness"]
         if "leader_brightness" in user_cfg:
@@ -2307,6 +2450,8 @@ def main():
         use_gps = args.use_gps
     if args.brightness is not None:
         panel_brightness = max(5, min(100, args.brightness))
+    if args.amoled_brightness is not None:
+        amoled_brightness = max(5, min(100, args.amoled_brightness))
     if args.text_brightness is not None:
         text_brightness = max(30, min(100, args.text_brightness))
     if args.leader_brightness is not None:

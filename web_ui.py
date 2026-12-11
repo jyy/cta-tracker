@@ -626,6 +626,23 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
         <button type="button" class="chip" data-corridor="50">50%</button>
       </div>
     </div>
+
+    <div class="slider-group">
+      <div class="slider-header">
+        <div>
+          <div class="slider-label">ESP32 AMOLED Mirror Brightness</div>
+          <div class="slider-hint">Independent brightness sent to /api/stream.bin &amp; /api/frame.bin</div>
+        </div>
+        <div class="slider-val" id="amoledBrightVal">65%</div>
+      </div>
+      <input id="amoledBrightSlider" type="range" min="5" max="100" step="1" value="65">
+      <div class="quick-row" id="amoledChips">
+        <button type="button" class="chip" data-amoled="25">25%</button>
+        <button type="button" class="chip" data-amoled="50">50%</button>
+        <button type="button" class="chip" data-amoled="75">75%</button>
+        <button type="button" class="chip" data-amoled="100">100%</button>
+      </div>
+    </div>
   </section>
 
   <section class="card">
@@ -969,6 +986,7 @@ function sendBrightnessDebounced() {
     try {
       await postJson("/api/settings", {
         brightness: parseInt($("brightSlider").value, 10),
+        amoled_brightness: parseInt($("amoledBrightSlider").value, 10),
         text_brightness: parseInt($("textBrightSlider").value, 10),
         leader_brightness: parseInt($("leaderBrightSlider").value, 10),
         corridor_brightness: parseInt($("corridorBrightSlider").value, 10)
@@ -1007,6 +1025,7 @@ function isDirty(s) {
   );
   return (
     c.brightness !== s.brightness ||
+    (c.amoled_brightness !== undefined ? c.amoled_brightness : 65) !== s.amoled_brightness ||
     c.text_brightness !== s.text_brightness ||
     (c.leader_brightness !== undefined ? c.leader_brightness : 35) !== s.leader_brightness ||
     (c.corridor_brightness !== undefined ? c.corridor_brightness : 25) !== s.corridor_brightness ||
@@ -1068,17 +1087,22 @@ function applyState(s) {
 
   if (!draggingSlider) {
     $("brightSlider").value = s.brightness;
+    if (s.amoled_brightness !== undefined) $("amoledBrightSlider").value = s.amoled_brightness;
     $("textBrightSlider").value = s.text_brightness;
     if (s.leader_brightness !== undefined) $("leaderBrightSlider").value = s.leader_brightness;
     if (s.corridor_brightness !== undefined) $("corridorBrightSlider").value = s.corridor_brightness;
   }
   $("brightVal").textContent = `${$("brightSlider").value}%`;
+  $("amoledBrightVal").textContent = `${$("amoledBrightSlider").value}%`;
   $("textBrightVal").textContent = `${$("textBrightSlider").value}%`;
   $("leaderBrightVal").textContent = `${$("leaderBrightSlider").value}%`;
   $("corridorBrightVal").textContent = `${$("corridorBrightSlider").value}%`;
 
   document.querySelectorAll("#brightChips .chip").forEach((el) => {
     el.classList.toggle("active", parseInt(el.dataset.bright, 10) === s.brightness);
+  });
+  document.querySelectorAll("#amoledChips .chip").forEach((el) => {
+    el.classList.toggle("active", parseInt(el.dataset.amoled, 10) === s.amoled_brightness);
   });
   document.querySelectorAll("#textChips .chip").forEach((el) => {
     el.classList.toggle("active", parseInt(el.dataset.text, 10) === s.text_brightness);
@@ -1303,8 +1327,22 @@ $("corridorBrightSlider").addEventListener("change", () => {
   sendBrightnessDebounced();
 });
 
+$("amoledBrightSlider").addEventListener("pointerdown", () => { draggingSlider = true; });
+$("amoledBrightSlider").addEventListener("pointerup", () => { draggingSlider = false; });
+$("amoledBrightSlider").addEventListener("input", () => {
+  $("amoledBrightVal").textContent = `${$("amoledBrightSlider").value}%`;
+  sendBrightnessDebounced();
+});
+$("amoledBrightSlider").addEventListener("change", () => {
+  draggingSlider = false;
+  sendBrightnessDebounced();
+});
+
 document.querySelectorAll("#brightChips .chip").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { brightness: parseInt(el.dataset.bright, 10) }));
+});
+document.querySelectorAll("#amoledChips .chip").forEach((el) => {
+  el.addEventListener("click", () => postJson("/api/settings", { amoled_brightness: parseInt(el.dataset.amoled, 10) }));
 });
 document.querySelectorAll("#textChips .chip").forEach((el) => {
   el.addEventListener("click", () => postJson("/api/settings", { text_brightness: parseInt(el.dataset.text, 10) }));
