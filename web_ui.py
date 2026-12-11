@@ -26,6 +26,9 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     --orange: #ff8700;
     --red: #ff3b3b;
     --radius: 14px;
+    --page-max: 560px;
+    --page-px: 14px;
+    --gap: 12px;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -37,9 +40,34 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     -webkit-font-smoothing: antialiased;
   }
   .wrap {
-    max-width: 560px;
+    max-width: var(--page-max);
     margin: 0 auto;
-    padding: 16px 14px 96px;
+    padding: 16px var(--page-px) 96px;
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--gap);
+    align-items: start;
+  }
+  .board-rail {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap);
+    min-width: 0;
+  }
+  .controls-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--gap);
+    align-items: start;
+    min-width: 0;
+  }
+  .col-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap);
+    min-width: 0;
   }
   header {
     display: flex;
@@ -88,7 +116,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     border: 1px solid var(--border);
     border-radius: var(--radius);
     padding: 14px;
-    margin-bottom: 12px;
+    min-width: 0;
   }
   .card-title {
     font-size: 0.75rem;
@@ -100,6 +128,56 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
+  }
+  details.card > summary.card-toggle {
+    list-style: none;
+    cursor: pointer;
+    user-select: none;
+    margin: 0;
+    gap: 10px;
+  }
+  details.card > summary.card-toggle::-webkit-details-marker {
+    display: none;
+  }
+  details.card > summary.card-toggle:hover {
+    color: var(--text);
+  }
+  .toggle-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .summary-tag {
+    font-size: 0.7rem;
+    font-weight: 600;
+    text-transform: none;
+    letter-spacing: 0;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .summary-tag.live { color: var(--green); border-color: rgba(0, 230, 77, 0.35); }
+  .summary-tag.demo { color: var(--amber); border-color: rgba(255, 180, 0, 0.35); }
+  .chevron {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-right: 1.8px solid currentColor;
+    border-bottom: 1.8px solid currentColor;
+    transform: rotate(45deg) translateY(-2px);
+    transition: transform 0.16s ease;
+    opacity: 0.75;
+    flex-shrink: 0;
+  }
+  details.card[open] > summary.card-toggle .chevron {
+    transform: rotate(-135deg) translateY(-2px);
+  }
+  .details-body {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(38, 48, 66, 0.65);
   }
 
   .slider-group { margin-bottom: 14px; }
@@ -298,14 +376,15 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     left: 0;
     right: 0;
     bottom: 0;
+    z-index: 20;
     background: rgba(15, 20, 29, 0.94);
     backdrop-filter: blur(10px);
     -webkit-backdrop-filter: blur(10px);
     border-top: 1px solid var(--border);
-    padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+    padding: 10px var(--page-px) calc(10px + env(safe-area-inset-bottom));
   }
   .save-inner {
-    max-width: 560px;
+    max-width: var(--page-max);
     margin: 0 auto;
     display: flex;
     align-items: center;
@@ -521,6 +600,57 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     border: 1px solid var(--border);
     color: #dce6ff;
   }
+
+  @media (min-width: 780px) {
+    :root {
+      --page-max: 1020px;
+      --page-px: 20px;
+      --gap: 14px;
+    }
+    .wrap {
+      padding-top: 20px;
+    }
+    header {
+      margin-bottom: 18px;
+    }
+    .layout {
+      grid-template-columns: minmax(310px, 336px) minmax(0, 1fr);
+    }
+    #ledCanvas {
+      max-width: 256px;
+      max-height: 256px;
+    }
+  }
+
+  @media (min-width: 780px) and (min-height: 740px) {
+    .board-rail {
+      position: sticky;
+      top: 16px;
+      max-height: calc(100vh - 96px);
+      max-height: calc(100dvh - 96px);
+      overflow-y: auto;
+    }
+  }
+
+  @media (min-width: 1160px) {
+    :root {
+      --page-max: 1480px;
+      --page-px: 24px;
+      --gap: 16px;
+    }
+    .layout {
+      grid-template-columns: minmax(316px, 344px) minmax(0, 1fr);
+    }
+    .controls-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .card-modes {
+      grid-column: 1 / -1;
+    }
+    .card-modes .btn-grid {
+      grid-template-columns: repeat(4, 1fr);
+    }
+  }
 </style>
 </head>
 <body>
@@ -536,25 +666,40 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     <span class="status-pill" id="statusPill">Connecting…</span>
   </header>
 
-  <section class="card">
-    <div class="card-title">
-      <span>Current Board</span>
-      <span style="display:flex;align-items:center;gap:8px;">
-        <span id="providerTag" style="color:var(--muted);">—</span>
-        <span id="clockTag" style="color:var(--amber);font-variant-numeric:tabular-nums;">--:--</span>
-      </span>
-    </div>
-    <div class="matrix-wrap">
-      <div class="matrix-bezel">
-        <canvas id="ledCanvas" width="256" height="256" aria-label="Live 32x32 LED matrix preview"></canvas>
-      </div>
-    </div>
-    <div class="bus-list" id="busList">
-      <div class="empty-note">Loading board state…</div>
-    </div>
-  </section>
+  <div class="layout">
+    <aside class="board-rail">
+      <section class="card">
+        <div class="card-title">
+          <span>Current Board</span>
+          <span style="display:flex;align-items:center;gap:8px;">
+            <span id="providerTag" style="color:var(--muted);">—</span>
+            <span id="clockTag" style="color:var(--amber);font-variant-numeric:tabular-nums;">--:--</span>
+          </span>
+        </div>
+        <div class="matrix-wrap">
+          <div class="matrix-bezel">
+            <canvas id="ledCanvas" width="256" height="256" aria-label="Live 32x32 LED matrix preview"></canvas>
+          </div>
+        </div>
+        <div class="bus-list" id="busList">
+          <div class="empty-note">Loading board state…</div>
+        </div>
+      </section>
 
-  <section class="card">
+      <section class="card card-logs">
+        <div class="card-title">
+          <span>Recent Logs</span>
+          <button type="button" class="mini-btn" id="btnClearLogs">Clear</button>
+        </div>
+        <div class="log-box" id="logBox">
+          <div class="empty-note">No log entries yet</div>
+        </div>
+      </section>
+    </aside>
+
+    <main class="controls-grid">
+      <div class="col-stack">
+        <section class="card">
     <div class="card-title">
       <span>Brightness &amp; Bloom Control</span>
     </div>
@@ -703,7 +848,9 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
   </section>
+      </div>
 
+      <div class="col-stack">
   <section class="card">
     <div class="card-title">
       <span>Minute Thresholds</span>
@@ -917,35 +1064,36 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       </div>
     </div>
   </section>
+      </div>
 
-  <section class="card">
-    <div class="card-title"><span>Live &amp; Demo Modes</span></div>
-    <div class="btn-grid">
-      <button type="button" class="btn live-btn" id="modeLive">Live CTA Data</button>
-      <button type="button" class="btn" id="modeAuto">Auto Demo</button>
-      <button type="button" class="btn" data-preset="1">Preset 1: 6m + Past</button>
-      <button type="button" class="btn" data-preset="2">Preset 2: Bunched</button>
-      <button type="button" class="btn" data-preset="3">Preset 3: Hurry 2m</button>
-      <button type="button" class="btn" data-preset="4">Preset 4: &lt;1m DUE</button>
-      <button type="button" class="btn" data-preset="5">Preset 5: Wait 10m</button>
-      <button type="button" class="btn" id="btnCycleDiag">Cycle Diag</button>
-    </div>
-    <div class="btn-grid-3">
-      <button type="button" class="btn" data-diag="NONE">NONE</button>
-      <button type="button" class="btn warn" data-diag="LOAD">LOAD</button>
-      <button type="button" class="btn danger" data-diag="ERR">ERR</button>
-    </div>
-  </section>
-
-  <section class="card">
-    <div class="card-title">
-      <span>Recent Logs</span>
-      <button type="button" class="mini-btn" id="btnClearLogs">Clear</button>
-    </div>
-    <div class="log-box" id="logBox">
-      <div class="empty-note">No log entries yet</div>
-    </div>
-  </section>
+      <details class="card card-modes" id="modesDetails">
+        <summary class="card-title card-toggle">
+          <span>Live &amp; Demo Modes</span>
+          <span class="toggle-right">
+            <span class="summary-tag" id="modesSummaryTag">—</span>
+            <span class="chevron" aria-hidden="true"></span>
+          </span>
+        </summary>
+        <div class="details-body">
+          <div class="btn-grid">
+            <button type="button" class="btn live-btn" id="modeLive">Live CTA Data</button>
+            <button type="button" class="btn" id="modeAuto">Auto Demo</button>
+            <button type="button" class="btn" data-preset="1">Preset 1: 6m + Past</button>
+            <button type="button" class="btn" data-preset="2">Preset 2: Bunched</button>
+            <button type="button" class="btn" data-preset="3">Preset 3: Hurry 2m</button>
+            <button type="button" class="btn" data-preset="4">Preset 4: &lt;1m DUE</button>
+            <button type="button" class="btn" data-preset="5">Preset 5: Wait 10m</button>
+            <button type="button" class="btn" id="btnCycleDiag">Cycle Diag</button>
+          </div>
+          <div class="btn-grid-3">
+            <button type="button" class="btn" data-diag="NONE">NONE</button>
+            <button type="button" class="btn warn" data-diag="LOAD">LOAD</button>
+            <button type="button" class="btn danger" data-diag="ERR">ERR</button>
+          </div>
+        </div>
+      </details>
+    </main>
+  </div>
 </div>
 
 <div class="save-bar">
@@ -1074,15 +1222,28 @@ function applyState(s) {
   $("configPath").textContent = s.config_path || "~/.config/cta-tracker/cta-tracker.json";
 
   const pill = $("statusPill");
+  const modeTag = $("modesSummaryTag");
   if (!s.active_hours) {
     pill.textContent = "Sleeping";
     pill.className = "status-pill sleep";
+    if (modeTag) {
+      modeTag.textContent = s.demo_mode ? (s.demo_label || "Demo") : "Sleeping";
+      modeTag.className = "summary-tag";
+    }
   } else if (s.demo_mode) {
     pill.textContent = s.demo_label || "Demo";
     pill.className = "status-pill demo";
+    if (modeTag) {
+      modeTag.textContent = s.demo_label || "Demo";
+      modeTag.className = "summary-tag demo";
+    }
   } else {
     pill.textContent = `Live • ${(s.provider || "").toUpperCase()}`;
     pill.className = "status-pill live";
+    if (modeTag) {
+      modeTag.textContent = "Live";
+      modeTag.className = "summary-tag live";
+    }
   }
 
   if (!draggingSlider) {
