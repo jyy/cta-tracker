@@ -42,7 +42,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
   .wrap {
     max-width: var(--page-max);
     margin: 0 auto;
-    padding: 16px var(--page-px) 96px;
+    padding: 14px var(--page-px) 96px;
   }
   .layout {
     display: grid;
@@ -69,12 +69,23 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     gap: var(--gap);
     min-width: 0;
   }
-  header {
+  .top-bar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: rgba(15, 20, 29, 0.94);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    padding: calc(10px + env(safe-area-inset-top)) var(--page-px) 10px;
+  }
+  .top-inner {
+    max-width: var(--page-max);
+    margin: 0 auto;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    margin-bottom: 14px;
   }
   .title-block h1 {
     font-size: 1.15rem;
@@ -608,10 +619,7 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       --gap: 14px;
     }
     .wrap {
-      padding-top: 20px;
-    }
-    header {
-      margin-bottom: 18px;
+      padding-top: 16px;
     }
     .layout {
       grid-template-columns: minmax(310px, 336px) minmax(0, 1fr);
@@ -622,12 +630,12 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
     }
   }
 
-  @media (min-width: 780px) and (min-height: 740px) {
+  @media (min-width: 780px) and (min-height: 800px) {
     .board-rail {
       position: sticky;
-      top: 16px;
-      max-height: calc(100vh - 96px);
-      max-height: calc(100dvh - 96px);
+      top: 76px;
+      max-height: calc(100vh - 156px);
+      max-height: calc(100dvh - 156px);
       overflow-y: auto;
     }
   }
@@ -654,8 +662,8 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
+<header class="top-bar">
+  <div class="top-inner">
     <div class="title-block">
       <h1>
         <span class="lt-badge" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
@@ -664,8 +672,10 @@ WEB_UI_HTML = r"""<!DOCTYPE html>
       <div class="subtitle" id="headerSub">Route 49 • Berteau → Lane Tech</div>
     </div>
     <span class="status-pill" id="statusPill">Connecting…</span>
-  </header>
+  </div>
+</header>
 
+<div class="wrap">
   <div class="layout">
     <aside class="board-rail">
       <section class="card">
